@@ -1,9 +1,11 @@
 // ==WindhawkMod==
 // @id              desktop-berths
 // @name            Desktop Berths
-// @description     Keeps pinned apps static on the left and groups running apps in the middle by virtual desktop (Windows 11).
+// @description     Keeps pinned apps static on the left and centers running apps in the middle grouped by virtual desktop (Windows 11).
 // @version         0.1.0
-// @author          Desktop Berths contributors
+// @author          wurenrumian
+// @github          https://github.com/wurenrumian
+// @homepage        https://github.com/wurenrumian/Desktop-Berths
 // @include         explorer.exe
 // @architecture    x86-64
 // @compilerOptions -lcomctl32 -lole32 -loleaut32 -lruntimeobject
@@ -14,28 +16,48 @@
 /*
 # Desktop Berths
 
-Keeps pinned taskbar apps in place on the left with **no running/active
-indicator** (or hides the pinned section entirely), and places **all** running
-apps (including running pinned apps) in the middle as native taskbar buttons,
-grouped by the virtual desktop each app's window belongs to.
+Separates **pinned** and **running** apps on the Windows 11 taskbar:
 
-When a pinned app is running, its real native button moves to the middle
-running zone (keeping native hover preview, jump list, progress, and active
-underline) while a lightweight static launcher icon holds its spot in the
-left pinned zone.
+- **Left (Pinned zone)**: Keeps pinned apps in their original order with no
+  running/active indicator (or hides the pinned zone entirely).
+- **Middle (Running zone)**: Places **all** running apps (including running
+  pinned apps) centered across the taskbar using native taskbar buttons, grouped
+  by virtual desktop with optional hairline separators.
+- When a pinned app is running, its native button moves to the middle running
+  zone (keeping hover preview, jump list, progress, and active indicator), while
+  a static launcher proxy holds its original spot on the left. Clicking the
+  proxy brings the app to the foreground (switching virtual desktops via UI
+  Automation when needed).
 
-Requires:
-- Windows 11, primary horizontal taskbar, left-aligned Start.
-- Settings > System > Multitasking > Desktops > "On the taskbar, show all
-  open windows" = **All desktops** (the mod does not change this setting).
+## Requirements
 
-Disabling the mod immediately restores the native layout. The mod does not
-change the Windows pinned list or the VirtualDesktopTaskbarFilter registry
-value.
+- Windows 11 x64, primary horizontal bottom taskbar, **Left**-aligned Start.
+- **Settings > System > Multitasking > Desktops > "On the taskbar, show all
+  open windows"** set to **All desktops** (this mod does not modify
+  `VirtualDesktopTaskbarFilter`).
 
-Do not combine with mods that also reposition or resize taskbar buttons
-(such as Taskbar Start Button Centered Origin, Taskbar Split, or taskbar
-label/icon-size mods that re-arrange the task list).
+## Compatibility
+
+- Disabling or uninstalling immediately restores the native layout. Does not
+  alter your Windows pinned list.
+- Works out of the box with full-width **Windows 11 Taskbar Styler** themes
+  (e.g. `TranslucentTaskbar`, `TintedGlass`, `Lucent`, `SunValley`) and
+  per-button tile themes (e.g. **`Matter`**, `Squircle`, `Bubbles`,
+  `CleanSlate`, `Plasma`, `Fluid`).
+- Shrink-frame single-pill themes (e.g. `DockLike`, `TaskbarXII`, `Surface`,
+  `Borderless`, `OS26_Liquid_Glass_*`) are partially supported: buttons will
+  not overlap or misalign, but the theme's single capsule does not split into
+  separate left and middle pills.
+- Do not combine with other mods that reposition or resize taskbar buttons
+  (e.g. `Taskbar Split`, `Taskbar Start Button Centered Origin`).
+
+## License & Credits
+
+Licensed under **GPL-3.0**. Adapted taskbar discovery, arrange hooks, view-model
+bridging, and indicator suppression techniques from:
+
+- [Taskbar Split](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-split.wh.cpp) (GPL-3.0, by Arkadiusz)
+- [Taskbar App State Indicators](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-app-state-indicators.wh.cpp) (GPL-3.0)
 */
 // ==/WindhawkModReadme==
 
@@ -55,9 +77,9 @@ label/icon-size mods that re-arrange the task list).
   - gap: Gap
 - separatorColor: auto
   $name: Separator line color
-  $description: Contrast color for desktop group separator lines. Auto matches the live taskbar block background.
+  $description: Color for desktop group separator lines. Auto follows the system taskbar light/dark theme.
   $options:
-  - auto: Auto (match backdrop contrast)
+  - auto: Auto (system taskbar theme)
   - light: Light line
   - dark: Dark line
 - showEmptyDesktops: false
@@ -2188,32 +2210,6 @@ bool BuildLayoutPlan() {
                    contentW, repeaterX,
                    freeSpan, runningWidth,
                    (tray || trayExtensionElement) ? 1 : 0);
-            for (auto const& sb : systemButtons) {
-                auto it = g_arrangePlan.find(winrt::get_abi(sb));
-                double px = (it != g_arrangePlan.end()) ? it->second.x : -999.0;
-                Wh_Log(L"  SYS %s w=%.1f curX=%.1f planX=%.1f",
-                       winrt::get_class_name(sb).c_str(),
-                       SystemButtonWidth(sb), ElementX(sb, content), px);
-            }
-            for (auto const& b : taskButtons) {
-                if (b.overflow) continue;
-                auto it = g_arrangePlan.find(winrt::get_abi(b.element));
-                double px = (it != g_arrangePlan.end()) ? it->second.x : -999.0;
-                std::wstring nm;
-                try {
-                    nm = Automation::AutomationProperties::GetName(b.element);
-                } catch (...) {
-                }
-                if (nm.size() > 24) nm.resize(24);
-                Wh_Log(L"  BTN '%s' run=%d pin=%d grp=%d w=%.1f curX=%.1f planX=%.1f",
-                       nm.c_str(), b.running ? 1 : 0, b.pinned,
-                       b.desktopGroup, b.width, ElementX(b.element, content), px);
-            }
-            for (auto const& p : g_planResult.pinnedProxies) {
-                Wh_Log(L"  PXY '%s' x=%.1f w=%.1f h=%.1f icon=%d (%.0fx%.0f)",
-                       p.tooltip.c_str(), p.x, p.width, p.height,
-                       p.iconSource ? 1 : 0, p.iconWidth, p.iconHeight);
-            }
         }
 
         g_planResult.ready = true;
