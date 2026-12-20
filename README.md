@@ -31,13 +31,14 @@
 | 设置 | 值 | 默认 | 说明 |
 |---|---|---|---|
 | `pinnedVisibility` | `static` / `hidden` | `static` | `static`：固定应用原位可见但静态化（无运行/active 指示）；`hidden`：固定区移出可视范围、不占位。 |
-| `groupSeparator` | `gap` / `line` | `gap` | 不同虚拟桌面分组之间只留间距，或间距加一条细分隔线。 |
+| `groupSeparator` | `line` / `gap` | `line` | 不同虚拟桌面分组之间留间距并加细分隔线，或仅留间距。 |
+| `separatorColor` | `auto` / `light` / `dark` | `auto` | 分隔线对比色（细腻 Fluent 细线）：`auto` 随系统任务栏浅/深色切换，也可强制亮色或暗色线。 |
 | `showEmptyDesktops` | bool | `false` | 为没有运行窗口的虚拟桌面保留一个空位槽（含组间距）。 |
 
 ## 行为说明
 
-- **固定区**：按 Windows 原始固定顺序排列在左侧，宽度保持原生。`static` 模式下通过 Composition 视觉透明度隐藏按钮内部的原生 `RunningIndicator`、`ProgressIndicator`、`MultiWindowElement` 与 `BackgroundElement`，点击行为仍是原生的（启动/前置/最小化）。固定应用即使正在运行也留在固定区，不会被复制到运行区（原生任务栏每个应用组只有一个按钮）。`hidden` 模式下固定按钮被排到视口外（不修改按钮的 `Visibility`，也不改 Windows 固定列表）。
-- **运行区**：只包含**未固定**且正在运行的应用按钮，保持原生样式、悬停预览、跳转列表与点击行为。按钮按所属虚拟桌面序号升序分组；同组内保持 Explorer 原生顺序。
+- **固定区**：按 Windows 原始固定顺序排列在左侧，宽度保持原生。`static` 模式下，未运行的固定应用保留原生按钮（只隐藏 `RunningIndicator`、`ProgressIndicator`、`MultiWindowElement`，保留 `BackgroundElement` 以完整兼容 `Matter` 等 Taskbar Styler 主题）；**已运行的固定应用**把原生按钮移到中间运行区，同时在原固定位置补一个静态代理图标（克隆同款单按钮 `BackgroundElement` 圆角方块，无运行指示；点击按跨桌面/前台情况优先切到对应窗口或走 UIA Invoke）。`hidden` 模式下固定按钮移出可视范围且不显示代理图标（不修改按钮 `Visibility`，也不改 Windows 固定列表）。
+- **运行区**：包含**所有正在运行的应用按钮**（包括已运行的固定应用与未固定应用），保持原生样式、悬停预览、跳转列表、运行下划线与点击行为。按钮按所属虚拟桌面序号升序分组；同组内保持 Explorer 原生顺序。
 - **多窗口应用**：一个按钮对应多个窗口时，仍由 Windows 原生分组策略决定；若其窗口分布在不同虚拟桌面，整个按钮归入其中**序号最小**的桌面组（不拆按钮）。
 - **无法判定归属时**：不丢按钮。窗口桌面查询失败时用 `IsWindowOnCurrentVirtualDesktop` 归入当前桌面组；仍失败或运行区信息不可用时按原生顺序归入运行区末尾。
 - **虚拟桌面增减/切换/窗口移动**：桌面切换通过 `CTaskBand::CurrentVirtualDesktopChanged` 立即刷新；窗口跨桌面移动、桌面增删由每秒一次的轻量签名轮询发现并刷新；按钮状态变化由 `TaskListButton::UpdateVisualStates` 钩子触发刷新。
@@ -54,7 +55,11 @@
 ## 冲突与兼容性
 
 - **不要同时启用**会重排/缩放任务栏按钮的 mod：如 **Taskbar Start Button Centered Origin**、**Taskbar Split**、Start 固定左类 mod、以及开启按钮重排/标签缩放的 Taskbar Labels / Taskbar height and icon size 等。
-- **Windows 11 Taskbar Styler**：如果主题修改了 `RunningIndicator` / `BackgroundElement` 等模板元素，静态化效果可能被覆盖或冲突，需实测。
+- **Windows 11 Taskbar Styler**（已对内置 54 个主题做源码扫描，并在本机实测 `Matter` 与 `DockLike`）：
+  - **推荐 / 完全兼容（38 个左右）**：
+    - 全宽透明/材质类（11 个，零布局冲突）：`TranslucentTaskbar`、`TintedGlass`、`Lucent`、`SunValley`、`WinXP`、`21996Taskbar`、`Oversimplified_Accentuated`、`Luminosity_variant_Classic`、`Luminosity_variant_Compact` 等。
+    - 单按钮瓷砖类（27 个，含 **`Matter`**、`Squircle`、`Bubbles`、`CleanSlate`、`Plasma`、`Fluid`、`Windows7`、`WinVista`）：插件保留原生 `BackgroundElement` 并克隆给左侧静态代理图标，视觉自然一致。
+  - **部分兼容（缩框单胶囊 / Dock 类，22 个）**：如 **`DockLike`**、`TaskbarXII`、`Surface`、`Luminosity_variant_Dock`、`LayerMicaUI`、`UltraWideFriendly`、`LiquidGlass2`、`Borderless`、`FluentGlass`、`OS26_Liquid_Glass_*`、`FrostyGlass`、`FrostedAcrylic`、`Minecraft_Hotbar`。这类主题将 `Taskbar.TaskbarFrame.Width` 设为 `Auto` 并画一条紧包 `ItemsRepeater` 的单胶囊；插件已改用 `Shell_TrayWnd` 宽度 ÷ `RasterizationScale` 避免按钮挤叠，并对 `6,0,-6,0` 类偏移 margin 做了代理/分隔线对齐补偿，但**单胶囊底板不会自动裂成「左 + 中」两块**。需要最佳视觉建议选 `Matter` / `Squircle` / `TranslucentTaskbar` 等主题。
 - **Virtual Desktop Preserve Taskbar Order**：与本插件都干预任务栏顺序，尚未实测，不保证可叠加。
 - **Taskbar Separators**：可与 `groupSeparator=gap` 叠加但属人工分隔；与按桌面自动分组无直接收益。
 - 本插件只挂接主任务栏（`Shell_TrayWnd`）的布局；副屏任务栏保持原生。
