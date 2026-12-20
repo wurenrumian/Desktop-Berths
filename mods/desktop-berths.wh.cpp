@@ -2,7 +2,7 @@
 // @id              desktop-berths
 // @name            Desktop Berths
 // @description     Keeps pinned apps static on the left and centers running apps in the middle grouped by virtual desktop (Windows 11).
-// @version         0.1.0
+// @version         0.1.1
 // @author          wurenrumian
 // @github          https://github.com/wurenrumian
 // @homepage        https://github.com/wurenrumian/Desktop-Berths
@@ -28,6 +28,9 @@ Separates **pinned** and **running** apps on the Windows 11 taskbar:
   a static launcher proxy holds its original spot on the left. Clicking the
   proxy brings the app to the foreground (switching virtual desktops via UI
   Automation when needed).
+- Drag a running taskbar button across virtual desktop groups to move its
+  window(s) to that desktop (when enabled). If the moved app had focus, the
+  active desktop follows it.
 
 ## Requirements
 
@@ -85,6 +88,9 @@ bridging, and indicator suppression techniques from:
 - showEmptyDesktops: false
   $name: Reserve space for desktops without running apps
   $description: Keep a placeholder slot for every virtual desktop, including empty ones.
+- dragToMoveDesktop: true
+  $name: Drag across groups to move window to another virtual desktop
+  $description: Drag a running taskbar button over another virtual desktop group to move its window(s) there (follows focus if the moved app was active). Uses internal Windows COM interfaces with automatic fallback if unavailable.
 */
 // ==/WindhawkModSettings==
 
@@ -107,10 +113,12 @@ bridging, and indicator suppression techniques from:
 // opacity, are adapted from Taskbar App State Indicators, GPL-3.0:
 // https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-app-state-indicators.wh.cpp
 //
-// Virtual desktop mapping uses only the documented
+// Virtual desktop read/grouping uses only the documented
 // IVirtualDesktopManager (GetWindowDesktopId / IsWindowOnCurrentVirtualDesktop)
-// plus the ordered VirtualDesktopIDs/CurrentVirtualDesktop registry values;
-// no undocumented build-specific COM vtable layouts.
+// plus the ordered VirtualDesktopIDs/CurrentVirtualDesktop registry values.
+// Optional drag-to-move-across-desktops lazily queries
+// IVirtualDesktopManagerInternal / IApplicationViewCollection via
+// ImmersiveShell (build-checked with graceful fallback if unavailable).
 
 #include <windhawk_utils.h>
 
@@ -124,8 +132,10 @@ bridging, and indicator suppression techniques from:
 #include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <winrt/Windows.UI.Composition.h>
+#include <winrt/Windows.UI.ViewManagement.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/base.h>
 
@@ -145,6 +155,8 @@ bridging, and indicator suppression techniques from:
 #include <vector>
 
 #include <objbase.h>
+#include <objectarray.h>
+#include <servprov.h>
 
 using namespace winrt::Windows::UI::Xaml;
 namespace media = winrt::Windows::UI::Xaml::Media;
@@ -159,6 +171,7 @@ struct Settings {
     std::atomic<bool> separatorLine{true};
     std::atomic<int> separatorColor{0};  // 0=auto, 1=light, 2=dark
     std::atomic<bool> showEmptyDesktops{false};
+    std::atomic<bool> dragToMoveDesktop{true};
 };
 
 Settings g_settings;
@@ -186,6 +199,7 @@ void LoadSettings() {
     g_settings.separatorColor.store(colorMode);
 
     g_settings.showEmptyDesktops.store(Wh_GetIntSetting(L"showEmptyDesktops") != 0);
+    g_settings.dragToMoveDesktop.store(Wh_GetIntSetting(L"dragToMoveDesktop") != 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +256,251 @@ void ReleaseVDM() {
         g_vdm = nullptr;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Internal COM helper for cross-process MoveViewToDesktop (drag-to-move only)
+// Gracefully degrades if Windows changes undocumented IIDs/vtable layout.
+// ---------------------------------------------------------------------------
+
+namespace vd_move {
+
+static const CLSID kClsidImmersiveShell = {
+    0xC2F03A33, 0x21F5, 0x47FA, {0xB4, 0xBB, 0x15, 0x63, 0x62, 0xA2, 0xF2, 0x39}};
+static const CLSID kClsidVDManagerInternal = {
+    0xC5E0CDCA, 0x7B6E, 0x41B2, {0x9F, 0xC4, 0xD9, 0x39, 0x75, 0xCC, 0x46, 0x7B}};
+static const IID kIidServiceProvider = {
+    0x6D5140C1, 0x7436, 0x11CE, {0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA}};
+static const IID kIidApplicationViewCollection = {
+    0x1841C6D7, 0x4F9D, 0x42C0, {0xAF, 0x41, 0x87, 0x47, 0x53, 0x8F, 0x10, 0xE5}};
+
+struct IVirtualDesktopCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE IsViewVisible(IUnknown*, BOOL*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetId(GUID*) = 0;
+};
+
+struct IApplicationViewCompat : public IUnknown {};
+
+struct IApplicationViewCollectionCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetViews(IObjectArray**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetViewsByZOrder(IObjectArray**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetViewsByAppUserModelId(LPCWSTR, IObjectArray**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetViewForHwnd(HWND, IApplicationViewCompat**) = 0;
+};
+
+struct VersionSpec {
+    IID managerInternal;
+    IID virtualDesktop;
+    bool usesHMonitor;
+    int getDesktopsSlot;
+    int moveViewSlot;
+    int switchDesktopSlot;
+};
+
+static const VersionSpec kVersionSpecs[] = {
+    // Win11 24H2 / 25H2 / 26100+ (and 22621/22631 .3085+)
+    {{0x53F5CA0B, 0x158F, 0x4124, {0x90, 0x0C, 0x05, 0x71, 0x58, 0x06, 0x0B, 0x27}},
+     {0x3F07F4BE, 0xB107, 0x441A, {0xAF, 0x0F, 0x39, 0xD8, 0x25, 0x29, 0x07, 0x2C}},
+     false, 7, 4, 9},
+    // Win11 22621.2215 - 22631.3084
+    {{0xA3175F2D, 0x239C, 0x4BD2, {0x8A, 0xA0, 0xEE, 0xBA, 0x8B, 0x0B, 0x13, 0x8E}},
+     {0x3F07F4BE, 0xB107, 0x441A, {0xAF, 0x0F, 0x39, 0xD8, 0x25, 0x29, 0x07, 0x2C}},
+     false, 7, 4, 9},
+    // Win11 22483 - 22620
+    {{0xB2F925B9, 0x5A0F, 0x4D2E, {0x9F, 0x4D, 0x2B, 0x15, 0x07, 0x59, 0x3C, 0x10}},
+     {0x536D3495, 0xB208, 0x4CC9, {0xAE, 0x26, 0xDE, 0x81, 0x11, 0x27, 0x5B, 0xF8}},
+     true, 8, 4, 10},
+    // Win11 22000 - 22482
+    {{0xB2F925B9, 0x5A0F, 0x4D2E, {0x9F, 0x4D, 0x2B, 0x15, 0x07, 0x59, 0x3C, 0x10}},
+     {0x536D3495, 0xB208, 0x4CC9, {0xAE, 0x26, 0xDE, 0x81, 0x11, 0x27, 0x5B, 0xF8}},
+     true, 7, 4, 9},
+};
+
+IServiceProvider* g_sp = nullptr;
+IUnknown* g_mgr = nullptr;
+IApplicationViewCollectionCompat* g_views = nullptr;
+int g_specIndex = -1;
+bool g_initFailed = false;
+
+void Release() {
+    if (g_views) { g_views->Release(); g_views = nullptr; }
+    if (g_mgr) { g_mgr->Release(); g_mgr = nullptr; }
+    if (g_sp) { g_sp->Release(); g_sp = nullptr; }
+    g_specIndex = -1;
+    g_initFailed = false;
+}
+
+DWORD GetRealWindowsBuild() {
+    using RtlGetVersion_t = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto fn = ntdll ? reinterpret_cast<RtlGetVersion_t>(
+                          GetProcAddress(ntdll, "RtlGetVersion"))
+                    : nullptr;
+    RTL_OSVERSIONINFOW info{sizeof(info)};
+    return (fn && fn(&info) == 0) ? info.dwBuildNumber : 0;
+}
+
+bool EnsureInit() {
+    if (g_mgr && g_views && g_specIndex >= 0) return true;
+    if (g_initFailed) return false;
+
+    HRESULT hr = CoCreateInstance(kClsidImmersiveShell, nullptr,
+                                  CLSCTX_LOCAL_SERVER, kIidServiceProvider,
+                                  reinterpret_cast<void**>(&g_sp));
+    if (FAILED(hr) || !g_sp) {
+        g_initFailed = true;
+        Wh_Log(L"Desktop Berths: ImmersiveShell unavailable (0x%08X); drag-to-move disabled",
+               static_cast<unsigned>(hr));
+        return false;
+    }
+
+    DWORD build = GetRealWindowsBuild();
+    int preferred[4] = {0, 1, 2, 3};
+    if (build >= 22483 && build < 22621) {
+        preferred[0] = 2; preferred[1] = 3; preferred[2] = 1; preferred[3] = 0;
+    } else if (build >= 22000 && build < 22483) {
+        preferred[0] = 3; preferred[1] = 2; preferred[2] = 1; preferred[3] = 0;
+    }
+
+    for (int idx : preferred) {
+        IUnknown* candidate = nullptr;
+        hr = g_sp->QueryService(kClsidVDManagerInternal,
+                                kVersionSpecs[idx].managerInternal,
+                                reinterpret_cast<void**>(&candidate));
+        if (SUCCEEDED(hr) && candidate) {
+            g_mgr = candidate;
+            g_specIndex = idx;
+            break;
+        }
+    }
+    if (!g_mgr || g_specIndex < 0) {
+        g_initFailed = true;
+        Wh_Log(L"Desktop Berths: IVirtualDesktopManagerInternal unsupported on build %lu; drag-to-move disabled",
+               build);
+        g_sp->Release();
+        g_sp = nullptr;
+        return false;
+    }
+
+    hr = g_sp->QueryService(kIidApplicationViewCollection,
+                            kIidApplicationViewCollection,
+                            reinterpret_cast<void**>(&g_views));
+    if (FAILED(hr) || !g_views) {
+        g_initFailed = true;
+        Wh_Log(L"Desktop Berths: IApplicationViewCollection unavailable (0x%08X); drag-to-move disabled",
+               static_cast<unsigned>(hr));
+        g_mgr->Release();
+        g_mgr = nullptr;
+        g_sp->Release();
+        g_sp = nullptr;
+        g_specIndex = -1;
+        return false;
+    }
+
+    Wh_Log(L"Desktop Berths: drag-to-move COM ready (build=%lu spec=%d)",
+           build, g_specIndex);
+    return true;
+}
+
+template <typename Fn>
+Fn SlotFn(void* obj, int index) {
+    return reinterpret_cast<Fn>((*reinterpret_cast<void***>(obj))[index]);
+}
+
+bool MoveWindowsToDesktop(const std::vector<HWND>& windows,
+                          const GUID& targetDesktopId,
+                          bool switchToTarget,
+                          size_t& outMoved,
+                          bool& outSwitched) {
+    outMoved = 0;
+    outSwitched = false;
+    if (windows.empty()) return false;
+    if (!EnsureInit()) return false;
+
+    const auto& spec = kVersionSpecs[g_specIndex];
+    IObjectArray* desktops = nullptr;
+    HRESULT hr = E_FAIL;
+    if (spec.usesHMonitor) {
+        using Fn = HRESULT(STDMETHODCALLTYPE*)(void*, HMONITOR, IObjectArray**);
+        hr = SlotFn<Fn>(g_mgr, spec.getDesktopsSlot)(g_mgr, nullptr, &desktops);
+    } else {
+        using Fn = HRESULT(STDMETHODCALLTYPE*)(void*, IObjectArray**);
+        hr = SlotFn<Fn>(g_mgr, spec.getDesktopsSlot)(g_mgr, &desktops);
+    }
+    if (FAILED(hr) || !desktops) {
+        Wh_Log(L"Desktop Berths: GetDesktops failed (0x%08X)",
+               static_cast<unsigned>(hr));
+        return false;
+    }
+
+    IVirtualDesktopCompat* targetDesktop = nullptr;
+    UINT count = 0;
+    desktops->GetCount(&count);
+    for (UINT i = 0; i < count; ++i) {
+        IVirtualDesktopCompat* desktop = nullptr;
+        if (SUCCEEDED(desktops->GetAt(i, spec.virtualDesktop,
+                                      reinterpret_cast<void**>(&desktop))) &&
+            desktop) {
+            GUID id{};
+            if (SUCCEEDED(desktop->GetId(&id)) &&
+                IsEqualGUID(id, targetDesktopId)) {
+                targetDesktop = desktop;
+                break;
+            }
+            desktop->Release();
+        }
+    }
+    desktops->Release();
+
+    if (!targetDesktop) {
+        Wh_Log(L"Desktop Berths: target desktop GUID not found");
+        return false;
+    }
+
+    using MoveFn = HRESULT(STDMETHODCALLTYPE*)(
+        void*, IApplicationViewCompat*, IVirtualDesktopCompat*);
+    auto moveFn = SlotFn<MoveFn>(g_mgr, spec.moveViewSlot);
+
+    for (HWND hwnd : windows) {
+        if (!hwnd || !IsWindow(hwnd)) continue;
+        IApplicationViewCompat* view = nullptr;
+        if (SUCCEEDED(g_views->GetViewForHwnd(hwnd, &view)) && view) {
+            HRESULT mhr = moveFn(g_mgr, view, targetDesktop);
+            view->Release();
+            if (SUCCEEDED(mhr)) {
+                outMoved++;
+            } else {
+                Wh_Log(L"Desktop Berths: MoveViewToDesktop hwnd=%p failed (0x%08X)",
+                       hwnd, static_cast<unsigned>(mhr));
+            }
+        }
+    }
+
+    if (outMoved > 0 && switchToTarget) {
+        HRESULT shr = E_FAIL;
+        if (spec.usesHMonitor) {
+            using SwitchFn = HRESULT(STDMETHODCALLTYPE*)(
+                void*, HMONITOR, IVirtualDesktopCompat*);
+            shr = SlotFn<SwitchFn>(g_mgr, spec.switchDesktopSlot)(
+                g_mgr, nullptr, targetDesktop);
+        } else {
+            using SwitchFn = HRESULT(STDMETHODCALLTYPE*)(
+                void*, IVirtualDesktopCompat*);
+            shr = SlotFn<SwitchFn>(g_mgr, spec.switchDesktopSlot)(
+                g_mgr, targetDesktop);
+        }
+        if (SUCCEEDED(shr)) {
+            outSwitched = true;
+        } else {
+            Wh_Log(L"Desktop Berths: SwitchDesktop failed (0x%08X)",
+                   static_cast<unsigned>(shr));
+        }
+    }
+
+    targetDesktop->Release();
+    return outMoved > 0;
+}
+
+}  // namespace vd_move
 
 struct DesktopList {
     std::vector<GUID> ids;
@@ -1023,6 +1282,79 @@ void RestoreAllSuppressed() {
     g_suppressed.clear();
 }
 
+// ---------------------------------------------------------------------------
+// Suppress native cross-zone slide animations on TaskListButton
+// ---------------------------------------------------------------------------
+
+struct SavedButtonAnim {
+    winrt::weak_ref<FrameworkElement> element;
+    wuc::ImplicitAnimationCollection implicit{nullptr};
+    media::Animation::TransitionCollection transitions{nullptr};
+    bool saved = false;
+};
+
+std::unordered_map<void*, SavedButtonAnim> g_savedAnims;
+
+void SuppressSlideAnimation(FrameworkElement const& element) {
+    if (!element) return;
+    try {
+        void* key = winrt::get_abi(element);
+        auto visual = Hosting::ElementCompositionPreview::GetElementVisual(element);
+
+        auto& entry = g_savedAnims[key];
+        if (!entry.saved || entry.element.get() != element) {
+            entry.element = element;
+            entry.implicit = visual.ImplicitAnimations();
+            entry.transitions = element.Transitions();
+            entry.saved = true;
+
+            static std::atomic<bool> loggedOnce;
+            if (!loggedOnce.exchange(true)) {
+                auto rt = element.RenderTransform();
+                Wh_Log(L"Desktop Berths: slide anim suppress (implicit=%d transitions=%d rt=%s)",
+                       entry.implicit ? 1 : 0,
+                       entry.transitions ? static_cast<int>(entry.transitions.Size()) : -1,
+                       rt ? winrt::get_class_name(rt).c_str() : L"none");
+            }
+        }
+
+        if (visual.ImplicitAnimations()) {
+            visual.ImplicitAnimations(nullptr);
+        }
+        if (auto tr = element.Transitions()) {
+            if (tr.Size() > 0) element.Transitions(nullptr);
+        }
+        visual.StopAnimation(L"Offset");
+        visual.StopAnimation(L"Translation");
+    } catch (...) {
+    }
+}
+
+void RestoreAllButtonAnims() {
+    for (auto& [key, entry] : g_savedAnims) {
+        try {
+            if (auto element = entry.element.get()) {
+                auto visual =
+                    Hosting::ElementCompositionPreview::GetElementVisual(element);
+                if (entry.implicit) visual.ImplicitAnimations(entry.implicit);
+                if (entry.transitions) element.Transitions(entry.transitions);
+            }
+        } catch (...) {
+        }
+    }
+    g_savedAnims.clear();
+}
+
+void PruneDeadButtonAnims() {
+    for (auto it = g_savedAnims.begin(); it != g_savedAnims.end();) {
+        if (!it->second.element.get()) {
+            it = g_savedAnims.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void SuppressButtonIndicators(FrameworkElement const& button) {
     void* key = winrt::get_abi(button);
     auto iconPanel = FindChildByName(button, L"IconPanel");
@@ -1726,6 +2058,418 @@ struct PinnedProxyOverlay {
 PinnedProxyOverlay g_pinnedProxies;
 
 // ---------------------------------------------------------------------------
+// Drag across desktop groups to move window(s) to another virtual desktop
+// ---------------------------------------------------------------------------
+
+struct DesktopGroupZone {
+    int desktopGroup = -1;
+    double startX = 0.0;
+    double endX = 0.0;
+};
+
+struct RunningButtonSlot {
+    winrt::weak_ref<FrameworkElement> button;
+    int desktopGroup = -1;
+    double startX = 0.0;
+    double endX = 0.0;
+};
+
+std::vector<DesktopGroupZone> g_desktopZones;
+std::vector<RunningButtonSlot> g_runningSlots;
+
+struct DragHighlightOverlay {
+    FrameworkElement host{nullptr};
+    Controls::Canvas canvas{nullptr};
+    Shapes::Rectangle bar{nullptr};
+
+    void Cleanup() {
+        if (canvas) {
+            try {
+                if (auto hostElement = host) {
+                    if (auto panel = hostElement.try_as<Controls::Panel>()) {
+                        auto children = panel.Children();
+                        uint32_t count = children.Size();
+                        void* canvasAbi = winrt::get_abi(
+                            canvas.as<winrt::Windows::Foundation::IUnknown>());
+                        for (uint32_t i = 0; i < count; ++i) {
+                            auto child = children.GetAt(i);
+                            if (child &&
+                                winrt::get_abi(child.as<
+                                    winrt::Windows::Foundation::IUnknown>()) ==
+                                    canvasAbi) {
+                                children.RemoveAt(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (...) {
+            }
+        }
+        bar = nullptr;
+        canvas = nullptr;
+        host = nullptr;
+    }
+
+    bool Ensure(FrameworkElement const& content) {
+        auto target = ResolveOverlayHost(content);
+        if (canvas && host == target) return true;
+        Cleanup();
+        if (!target) return false;
+        auto panel = target.try_as<Controls::Panel>();
+        if (!panel) return false;
+        try {
+            Controls::Canvas newCanvas;
+            newCanvas.IsHitTestVisible(false);
+            newCanvas.HorizontalAlignment(HorizontalAlignment::Stretch);
+            newCanvas.VerticalAlignment(VerticalAlignment::Stretch);
+            try {
+                Controls::Grid::SetColumnSpan(newCanvas, 16);
+                Controls::Canvas::SetZIndex(newCanvas, 11);
+            } catch (...) {
+            }
+            Shapes::Rectangle rect;
+            rect.Height(3.0);
+            rect.RadiusX(1.5);
+            rect.RadiusY(1.5);
+            rect.IsHitTestVisible(false);
+            rect.Visibility(Visibility::Collapsed);
+            newCanvas.Children().Append(rect);
+
+            panel.Children().Append(newCanvas);
+            canvas = newCanvas;
+            bar = rect;
+            host = target;
+            return true;
+        } catch (...) {
+            bar = nullptr;
+            canvas = nullptr;
+            host = nullptr;
+            return false;
+        }
+    }
+
+    void ShowZone(FrameworkElement const& content, DesktopGroupZone const& zone) {
+        if (!Ensure(content) || !bar) return;
+        try {
+            double offsetX = (host == content) ? 0.0 : ElementX(host, content);
+            double height = host.ActualHeight() > 0 ? host.ActualHeight()
+                                                    : content.ActualHeight();
+            double w = std::max(12.0, zone.endX - zone.startX);
+            winrt::Windows::UI::Color accent =
+                winrt::Windows::UI::ColorHelper::FromArgb(230, 0, 120, 212);
+            try {
+                winrt::Windows::UI::ViewManagement::UISettings ui;
+                auto c = ui.GetColorValue(
+                    winrt::Windows::UI::ViewManagement::UIColorType::Accent);
+                c.A = 235;
+                accent = c;
+            } catch (...) {
+            }
+            bar.Fill(media::SolidColorBrush(accent));
+            bar.Width(w);
+            Controls::Canvas::SetLeft(bar, zone.startX - offsetX);
+            Controls::Canvas::SetTop(bar, std::max(0.0, height - 4.0));
+            bar.Visibility(Visibility::Visible);
+        } catch (...) {
+        }
+    }
+
+    void Hide() {
+        if (bar) {
+            try {
+                bar.Visibility(Visibility::Collapsed);
+            } catch (...) {
+            }
+        }
+    }
+};
+
+DragHighlightOverlay g_dragHighlight;
+
+int HitTestDesktopZone(double x, DesktopGroupZone* outZone = nullptr) {
+    if (g_desktopZones.empty()) return -1;
+    for (auto const& z : g_desktopZones) {
+        if (x >= z.startX && x <= z.endX) {
+            if (outZone) *outZone = z;
+            return z.desktopGroup;
+        }
+    }
+    // Forgiving nearest-group match inside gaps between visible groups.
+    const DesktopGroupZone* first = &g_desktopZones.front();
+    const DesktopGroupZone* last = &g_desktopZones.back();
+    if (x < first->startX - 24.0 || x > last->endX + 24.0) return -1;
+    const DesktopGroupZone* best = nullptr;
+    double bestDist = 1e9;
+    for (auto const& z : g_desktopZones) {
+        double center = (z.startX + z.endX) / 2.0;
+        double d = std::abs(x - center);
+        if (d < bestDist) {
+            bestDist = d;
+            best = &z;
+        }
+    }
+    if (best) {
+        if (outZone) *outZone = *best;
+        return best->desktopGroup;
+    }
+    return -1;
+}
+
+void InvalidateCache();
+void RequestRefresh();
+
+struct DragSession {
+    bool pressed = false;
+    bool active = false;
+    double startX = 0.0;
+    double lastX = 0.0;
+    int sourceGroup = -1;
+    int targetGroup = -1;
+    HWND prevForeground = nullptr;
+    winrt::weak_ref<FrameworkElement> button;
+    winrt::weak_ref<FrameworkElement> content;
+
+    void Reset() {
+        pressed = false;
+        active = false;
+        startX = 0.0;
+        lastX = 0.0;
+        sourceGroup = -1;
+        targetGroup = -1;
+        prevForeground = nullptr;
+        button = {};
+        content = {};
+        g_dragHighlight.Hide();
+    }
+};
+
+HWND FindFocusedWindowInList(const std::vector<HWND>& windows,
+                             HWND prevForeground,
+                             HWND currentForeground) {
+    HWND candidates[4] = {
+        prevForeground,
+        prevForeground ? GetAncestor(prevForeground, GA_ROOTOWNER) : nullptr,
+        currentForeground,
+        currentForeground ? GetAncestor(currentForeground, GA_ROOTOWNER) : nullptr,
+    };
+    for (HWND cand : candidates) {
+        if (!cand) continue;
+        for (HWND hwnd : windows) {
+            if (hwnd && hwnd == cand) return hwnd;
+        }
+    }
+    return nullptr;
+}
+
+struct TaskbarDragController {
+    winrt::weak_ref<FrameworkElement> attachedTo;
+    Input::PointerEventHandler pressedHandler{nullptr};
+    Input::PointerEventHandler movedHandler{nullptr};
+    Input::PointerEventHandler releasedHandler{nullptr};
+    Input::PointerEventHandler canceledHandler{nullptr};
+    DragSession session;
+
+    void FinishDrop() {
+        if (!session.active) {
+            session.Reset();
+            return;
+        }
+        int src = session.sourceGroup;
+        int dst = session.targetGroup;
+        HWND prevFg = session.prevForeground;
+        auto button = session.button.get();
+        session.Reset();
+
+        if (!button || dst < 0 || dst == src || dst == kTailGroupKey) return;
+        auto list = ReadDesktopList();
+        if (static_cast<size_t>(dst) >= list.ids.size()) return;
+
+        auto item = GetButtonItem(button);
+        ViewModelKind kind = item ? GetViewModelKind(winrt::get_abi(item))
+                                  : ViewModelKind::kNone;
+        std::vector<HWND> windows;
+        if (!IsViewModelBridgeAvailable() || kind == ViewModelKind::kNone ||
+            !ResolveButtonWindows(item, kind, windows) || windows.empty()) {
+            Wh_Log(L"Desktop Berths: drag move skipped (no windows resolved)");
+            return;
+        }
+
+        HWND focusHwnd =
+            FindFocusedWindowInList(windows, prevFg, GetForegroundWindow());
+        bool followFocus = (focusHwnd != nullptr);
+        size_t moved = 0;
+        bool switched = false;
+        bool ok = vd_move::MoveWindowsToDesktop(
+            windows, list.ids[dst], followFocus, moved, switched);
+        Wh_Log(L"Desktop Berths: drag move D%d -> D%d wins=%zu moved=%zu ok=%d follow=%d switched=%d",
+               src, dst, windows.size(), moved, ok ? 1 : 0,
+               followFocus ? 1 : 0, switched ? 1 : 0);
+        if (switched && focusHwnd && IsWindow(focusHwnd)) {
+            if (IsIconic(focusHwnd)) {
+                ShowWindowAsync(focusHwnd, SW_RESTORE);
+            }
+            if (!SetForegroundWindow(focusHwnd)) {
+                SwitchToThisWindow(focusHwnd, TRUE);
+            }
+        }
+        if (ok) {
+            SuppressSlideAnimation(button);
+            InvalidateCache();
+            RequestRefresh();
+        }
+    }
+
+    void Attach(FrameworkElement const& content) {
+        if (!content) return;
+        if (attachedTo.get() == content) return;
+        Detach();
+        try {
+            pressedHandler = Input::PointerEventHandler(
+                [this](winrt::Windows::Foundation::IInspectable const&,
+                       Input::PointerRoutedEventArgs const& args) {
+                    if (g_unloading || !g_layoutActive ||
+                        !g_settings.dragToMoveDesktop.load()) {
+                        return;
+                    }
+                    auto contentEl = attachedTo.get();
+                    if (!contentEl) return;
+                    try {
+                        auto pt = args.GetCurrentPoint(contentEl);
+                        if (!pt.Properties().IsLeftButtonPressed()) return;
+                        double x = pt.Position().X;
+                        for (auto const& slot : g_runningSlots) {
+                            if (x >= slot.startX && x <= slot.endX) {
+                                auto btn = slot.button.get();
+                                if (btn && slot.desktopGroup != kTailGroupKey) {
+                                    session.Reset();
+                                    session.pressed = true;
+                                    session.startX = x;
+                                    session.lastX = x;
+                                    session.sourceGroup = slot.desktopGroup;
+                                    session.targetGroup = slot.desktopGroup;
+                                    session.prevForeground = GetForegroundWindow();
+                                    session.button = btn;
+                                    session.content = contentEl;
+                                }
+                                break;
+                            }
+                        }
+                    } catch (...) {
+                    }
+                });
+
+            movedHandler = Input::PointerEventHandler(
+                [this](winrt::Windows::Foundation::IInspectable const&,
+                       Input::PointerRoutedEventArgs const& args) {
+                    if (!session.pressed || g_unloading) return;
+                    auto contentEl = session.content.get();
+                    if (!contentEl) {
+                        session.Reset();
+                        return;
+                    }
+                    try {
+                        auto pt = args.GetCurrentPoint(contentEl);
+                        if (!pt.Properties().IsLeftButtonPressed()) {
+                            FinishDrop();
+                            return;
+                        }
+                        double x = pt.Position().X;
+                        session.lastX = x;
+                        if (!session.active &&
+                            std::abs(x - session.startX) >= 8.0) {
+                            session.active = true;
+                        }
+                        if (session.active) {
+                            DesktopGroupZone zone;
+                            int dst = HitTestDesktopZone(x, &zone);
+                            session.targetGroup = dst;
+                            if (dst >= 0 && dst != session.sourceGroup &&
+                                dst != kTailGroupKey) {
+                                g_dragHighlight.ShowZone(contentEl, zone);
+                            } else {
+                                g_dragHighlight.Hide();
+                            }
+                        }
+                    } catch (...) {
+                    }
+                });
+
+            releasedHandler = Input::PointerEventHandler(
+                [this](winrt::Windows::Foundation::IInspectable const&,
+                       Input::PointerRoutedEventArgs const& args) {
+                    if (!session.pressed) return;
+                    try {
+                        if (auto contentEl = session.content.get()) {
+                            auto pt = args.GetCurrentPoint(contentEl);
+                            DesktopGroupZone zone;
+                            int dst = HitTestDesktopZone(pt.Position().X, &zone);
+                            if (dst >= 0) session.targetGroup = dst;
+                        }
+                    } catch (...) {
+                    }
+                    FinishDrop();
+                });
+
+            canceledHandler = Input::PointerEventHandler(
+                [this](winrt::Windows::Foundation::IInspectable const&,
+                       Input::PointerRoutedEventArgs const&) {
+                    if (!session.pressed) return;
+                    if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+                        FinishDrop();
+                    } else {
+                        session.Reset();
+                    }
+                });
+
+            content.AddHandler(UIElement::PointerPressedEvent(),
+                               winrt::box_value(pressedHandler), true);
+            content.AddHandler(UIElement::PointerMovedEvent(),
+                               winrt::box_value(movedHandler), true);
+            content.AddHandler(UIElement::PointerReleasedEvent(),
+                               winrt::box_value(releasedHandler), true);
+            content.AddHandler(UIElement::PointerCanceledEvent(),
+                               winrt::box_value(canceledHandler), true);
+            attachedTo = content;
+        } catch (...) {
+            Detach();
+        }
+    }
+
+    void Detach() {
+        session.Reset();
+        if (auto content = attachedTo.get()) {
+            try {
+                if (pressedHandler) {
+                    content.RemoveHandler(UIElement::PointerPressedEvent(),
+                                          winrt::box_value(pressedHandler));
+                }
+                if (movedHandler) {
+                    content.RemoveHandler(UIElement::PointerMovedEvent(),
+                                          winrt::box_value(movedHandler));
+                }
+                if (releasedHandler) {
+                    content.RemoveHandler(UIElement::PointerReleasedEvent(),
+                                          winrt::box_value(releasedHandler));
+                }
+                if (canceledHandler) {
+                    content.RemoveHandler(UIElement::PointerCanceledEvent(),
+                                          winrt::box_value(canceledHandler));
+                }
+            } catch (...) {
+            }
+        }
+        pressedHandler = nullptr;
+        movedHandler = nullptr;
+        releasedHandler = nullptr;
+        canceledHandler = nullptr;
+        attachedTo = {};
+    }
+};
+
+TaskbarDragController g_dragController;
+
+// ---------------------------------------------------------------------------
 // Layout planning
 // ---------------------------------------------------------------------------
 
@@ -2175,6 +2919,8 @@ bool BuildLayoutPlan() {
                 break;
             }
         }
+        g_desktopZones.clear();
+        g_runningSlots.clear();
         double x = runningStart;
         bool firstGroup = true;
         for (auto& [key, buttons] : orderedGroups) {
@@ -2186,13 +2932,26 @@ bool BuildLayoutPlan() {
                 x += baseGap * step;
             }
             firstGroup = false;
+            double groupStartX = x + runningShiftX;
             if (buttons.empty()) {
                 x += kEmptyDesktopSlotWidth * step;
+                if (key >= 0 && key != kTailGroupKey) {
+                    g_desktopZones.push_back(
+                        {key, groupStartX, x + runningShiftX});
+                }
                 continue;
             }
             for (auto* button : buttons) {
+                double btnStartX = x + runningShiftX;
                 PlanElement(button->element, x - repeaterX);
                 x += button->width * step;
+                if (!button->overflow && key >= 0 && key != kTailGroupKey) {
+                    g_runningSlots.push_back(
+                        {button->element, key, btnStartX, x + runningShiftX});
+                }
+            }
+            if (key >= 0 && key != kTailGroupKey) {
+                g_desktopZones.push_back({key, groupStartX, x + runningShiftX});
             }
         }
 
@@ -2247,13 +3006,33 @@ HRESULT WINAPI ElementArrange_Hook(void* self,
             if (element) {
                 auto found = g_arrangePlan.find(winrt::get_abi(element));
                 if (found != g_arrangePlan.end()) {
+                    SuppressSlideAnimation(element);
                     rect.X = found->second.x;
                 }
             }
         } catch (...) {
         }
     }
-    return ElementArrange_Original(self, rect);
+    HRESULT hr = ElementArrange_Original(self, rect);
+    if (g_useArrangePlan && !g_unloading) {
+        try {
+            FrameworkElement element{nullptr};
+            reinterpret_cast<::IUnknown*>(self)->QueryInterface(
+                winrt::guid_of<FrameworkElement>(), winrt::put_abi(element));
+            if (element) {
+                auto found = g_arrangePlan.find(winrt::get_abi(element));
+                if (found != g_arrangePlan.end()) {
+                    auto visual =
+                        Hosting::ElementCompositionPreview::GetElementVisual(
+                            element);
+                    visual.StopAnimation(L"Offset");
+                    visual.StopAnimation(L"Translation");
+                }
+            }
+        } catch (...) {
+        }
+    }
+    return hr;
 }
 
 bool EnsureArrangeHook() {
@@ -2311,18 +3090,28 @@ void ApplyPendingOverlays() {
     } else {
         g_pinnedProxies.HideAll();
     }
+    if (g_settings.dragToMoveDesktop.load()) {
+        g_dragController.Attach(content);
+    } else {
+        g_dragController.Detach();
+        g_dragHighlight.Hide();
+    }
 }
 
 void ApplyPostArrangePlan() {
     if (!g_planResult.ready) {
         g_layoutActive = false;
         RestoreAllSuppressed();
+        RestoreAllButtonAnims();
         g_pendingOverlays = {};
+        g_dragController.session.Reset();
+        g_dragHighlight.Hide();
         g_pinnedProxies.HideAll();
         g_separators.HideAll();
         return;
     }
     g_layoutActive = true;
+    PruneDeadButtonAnims();
 
     // Pinned visual suppression/restoration.
     bool pinnedHidden = g_settings.pinnedHidden.load();
@@ -2363,11 +3152,32 @@ void ApplyPostArrangePlan() {
         g_pendingOverlays.pinnedProxies =
             std::move(g_planResult.pinnedProxies);
 
-        HWND window = g_taskbarWindow;
-        if (window && g_taskbarSubclassed &&
-            !g_overlayUpdateQueued.exchange(true)) {
-            if (!PostMessageW(window, UpdateOverlaysMessage(), 0, 0)) {
-                g_overlayUpdateQueued = false;
+        auto overlayHost = ResolveOverlayHost(content);
+        bool canSyncSeparators =
+            !g_pendingOverlays.showSeparators ||
+            g_pendingOverlays.separatorPositions.empty() ||
+            (g_separators.canvas && g_separators.host == overlayHost &&
+             g_separators.pool.size() >=
+                 g_pendingOverlays.separatorPositions.size());
+        bool canSyncProxies =
+            !g_pendingOverlays.showProxies ||
+            g_pendingOverlays.pinnedProxies.empty() ||
+            (g_pinnedProxies.canvas && g_pinnedProxies.host == overlayHost &&
+             g_pinnedProxies.pool.size() >=
+                 g_pendingOverlays.pinnedProxies.size());
+
+        // When overlay canvases and pooled slots already exist, update their
+        // coordinates/visibility synchronously right after Arrange so closing or
+        // launching a pinned app never flashes a blank hole on the left.
+        if (overlayHost && canSyncSeparators && canSyncProxies) {
+            ApplyPendingOverlays();
+        } else {
+            HWND window = g_taskbarWindow;
+            if (window && g_taskbarSubclassed &&
+                !g_overlayUpdateQueued.exchange(true)) {
+                if (!PostMessageW(window, UpdateOverlaysMessage(), 0, 0)) {
+                    g_overlayUpdateQueued = false;
+                }
             }
         }
     } catch (...) {
@@ -2514,6 +3324,9 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* self) {
             entry->second.running != running ||
             entry->second.pinned != pinned) {
             entry->second = RunningStateCache{element, running, pinned};
+            if (g_layoutActive) {
+                SuppressSlideAnimation(element);
+            }
             InvalidateCache();
             RequestRefresh();
         }
@@ -2614,10 +3427,16 @@ LRESULT CALLBACK TaskbarSubclassProc(HWND window, UINT message, WPARAM wParam,
             KillTimer(window, kRefreshTimerId);
         }
         RestoreAllSuppressed();
+        RestoreAllButtonAnims();
+        g_dragController.Detach();
+        g_dragHighlight.Cleanup();
+        g_desktopZones.clear();
+        g_runningSlots.clear();
         g_pendingOverlays = {};
         g_overlayUpdateQueued = false;
         g_pinnedProxies.Cleanup();
         g_separators.Cleanup();
+        vd_move::Release();
         ReleaseVDM();
         g_widgetsInvalidated = true;
         g_taskbarWindow = nullptr;
@@ -2662,10 +3481,16 @@ LRESULT CALLBACK TaskbarSubclassProc(HWND window, UINT message, WPARAM wParam,
             KillTimer(window, kRefreshTimerId);
         }
         RestoreAllSuppressed();
+        RestoreAllButtonAnims();
+        g_dragController.Detach();
+        g_dragHighlight.Cleanup();
+        g_desktopZones.clear();
+        g_runningSlots.clear();
         g_pendingOverlays = {};
         g_overlayUpdateQueued = false;
         g_pinnedProxies.Cleanup();
         g_separators.Cleanup();
+        vd_move::Release();
         ReleaseVDM();
         try {
             if (auto repeater = GetTaskbarRepeater()) {
