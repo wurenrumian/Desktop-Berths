@@ -1,5 +1,7 @@
 # Desktop Berths
 
+简体中文 | [English](./README.en.md)
+
 一个 Windows 11 [Windhawk](https://windhawk.net/) 插件，把**固定在任务栏上的应用**和**正在运行的应用**分开排布：
 
 - **固定区**：左对齐任务栏下固定应用原位可见且静态化（不显示运行状态）；居中任务栏下默认隐藏（均可按模式单独切换）。
@@ -35,14 +37,14 @@
 | `groupSeparator` | `line` / `gap` | `line` | 不同虚拟桌面分组之间留间距并加柔和细分隔线，或仅留间距。 |
 | `separatorColor` | `auto` / `light` / `dark` | `auto` | 分隔线颜色：`auto` 跟随系统任务栏浅/深色切换，也可手动指定亮色或暗色细线。 |
 | `showEmptyDesktops` | `bool` | `false` | 是否呈现空桌面（无运行窗口的虚拟桌面）：开启后保留空位槽（含组间距及分隔线）；关闭则完全隐藏。 |
-| `dragToMoveDesktop` | `bool` | `true` | 拖拽运行区图标时图标跟随指针：在同一桌面组内松开可按指针位置重排（运行期记住顺序）；拖到其它桌面组的分隔区会高亮目标组，松开后将该应用窗口移动到目标虚拟桌面（若焦点原本在该应用上，则自动切过去并保持聚焦）。 |
+| `dragToMoveDesktop` | `bool` | `true` | 拖拽运行区图标时图标跟随指针：在同一桌面组内松开可按指针位置重排（运行期记住顺序）；拖到其它桌面组的分隔区会高亮目标组，松开后将该应用的全部窗口移动到目标虚拟桌面（若焦点原本在该应用上，则自动切过去并保持聚焦）。 |
 
 ## 工作方式
 
-- **固定区与静态代理**：未运行的固定应用保留原生按钮（只隐藏 `RunningIndicator`、`ProgressIndicator`、`MultiWindowElement`，保留 `BackgroundElement` 以兼容主题）；**已运行的固定应用**把原生按钮移到中间运行区（完整保留悬停预览、跳转列表、进度条和活跃下划线），并在原固定槽位渲染一个克隆同款 `BackgroundElement` 的静态代理图标。点击代理图标会优先切回前台，跨桌面窗口通过 UI Automation `Invoke` 交由 Explorer 切换桌面并聚焦。固定区严格保持 Windows 原生顺序以对齐 `Win + 1..9`（暂不支持直接拖拽重排；如需调整固定顺序，临时禁用插件后在原生任务栏拖动即可）。
+- **固定区与静态代理**：未运行的固定应用保留原生按钮（只隐藏 `RunningIndicator`、`ProgressIndicator`、`MultiWindowElement`，保留 `BackgroundElement` 以兼容主题）；**已运行的固定应用**把原生按钮移到中间运行区（完整保留悬停预览、跳转列表、进度条和活跃下划线），并在原固定槽位渲染一个克隆同款 `BackgroundElement` 的静态代理图标。点击代理图标会优先切回前台，跨桌面窗口通过 UI Automation `Invoke` 交由 Explorer 切换桌面并聚焦。固定区严格保持 Windows 原生顺序以对齐 `Win + 1..9`（暂不支持直接拖拽重排；如需调整固定顺序，临时禁用插件后在原生任务栏拖动即可）。代理图标只响应左键：中键「新开实例」与右键跳转列表仅在中间运行区的原生按钮上可用。
 - **运行区与分组**：包含所有运行中的应用按钮，相对整个 `Shell_TrayWnd` 宽度居中（空间不足时平滑贴靠固定区或托盘不重叠），按虚拟桌面序号升序分组；同组内保持原生顺序。
 - **多窗口与降级**：多窗口应用仍按 Windows 原生分组策略合并；若窗口分布在多个桌面，归入**序号最小**的桌面组。窗口归属查询失败时回退 `IsWindowOnCurrentVirtualDesktop` 归入当前桌面组，仍失败则归入末尾组，不会丢按钮。
-- **虚拟桌面映射与拖拽移窗**：读取与分组仅使用公开 COM 接口 `IVirtualDesktopManager`（`GetWindowDesktopId` / `IsWindowOnCurrentVirtualDesktop`）加只读注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops` 的 `VirtualDesktopIDs` / `CurrentVirtualDesktop`。**拖拽跨组移窗**（`dragToMoveDesktop`）按需懒加载内部 COM 接口（`ImmersiveShell` → `IApplicationViewCollection` + `IVirtualDesktopManagerInternal::MoveViewToDesktop` / `SwitchDesktop`，按 Windows build 匹配 IID/槽位）；若原焦点就在被移动的应用上，会跟随切换到目标桌面并保持聚焦；若未来系统更新导致接口不可用，自动降级并记日志，不影响核心分组与布局。
+- **虚拟桌面映射与拖拽移窗**：读取与分组仅使用公开 COM 接口 `IVirtualDesktopManager`（`GetWindowDesktopId` / `IsWindowOnCurrentVirtualDesktop`）加只读注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops` 的 `VirtualDesktopIDs` / `CurrentVirtualDesktop`。**拖拽跨组移窗**（`dragToMoveDesktop`）按需懒加载内部 COM 接口（`ImmersiveShell` → `IApplicationViewCollection` + `IVirtualDesktopManagerInternal::MoveViewToDesktop` / `SwitchDesktop`，按 Windows build 匹配 IID/槽位）；跨组移窗按应用整体执行——若该应用的窗口分布在多个虚拟桌面，会被一并移到目标桌面；若原焦点就在被移动的应用上，会跟随切换到目标桌面并保持聚焦；若未来系统更新导致接口不可用，自动降级并记日志，不影响核心分组与布局。
 - **刷新时机**：桌面切换通过 `CTaskBand::CurrentVirtualDesktopChanged` 即时刷新；按钮状态变化由 `TaskListButton::UpdateVisualStates` 触发；跨桌面移窗与桌面增删由每秒一次的轻量签名轮询覆盖。
 - **动画与拖拽**：运行区内部（启动/关闭未固定应用、桌面分组变化、拖拽重排）保留系统原生重排动画；跨区（固定区 ↔ 运行区、固定区显示/隐藏）仅对跳区按钮重置 `Translation` 并直接落位，避免图标横跨任务栏飞移或残留旧平移量导致图标重叠。拖拽运行区按钮时仅临时接管被拖按钮的动画，图标 1:1 跟随指针、相邻按钮用原生动画让位，松开后直接落位并恢复原生动画；普通点击仍走原生点击路径。
 
@@ -50,9 +52,9 @@
 
 ### Windows 11 Taskbar Styler
 
-已对内置 54 个主题做源码扫描，并在 Windows 11 `26300` 上实测 `Matter` 与 `DockLike`：
+已对内置 54 个主题做源码扫描，并在 Windows 11 `26300` 上实测 `Matter` 与 `DockLike`。按结构特征归类如下（同一主题可能同时命中多类，故各类条目合计大于 54）：
 
-| 级别 | 数量 | 代表主题 | 说明 |
+| 级别 | 主题数 | 代表主题 | 说明 |
 |---|---|---|---|
 | **完全兼容** | 11 | `TranslucentTaskbar`, `TintedGlass`, `Lucent`, `SunValley`, `WinXP`, `21996Taskbar`, `Luminosity_variant_Classic`, `Luminosity_variant_Compact` | 只改颜色/模糊/透明度，零布局冲突。 |
 | **自然兼容** | 27 | **`Matter`**, `Squircle`, `Bubbles`, `CleanSlate`, `Plasma`, `Fluid`, `Windows7`, `WinVista` | 单按钮瓷砖类主题。插件保留原生 `BackgroundElement` 并克隆给静态代理图标，质感一致。 |
@@ -78,3 +80,13 @@
 ## 构建
 
 已使用 Windhawk 1.7.3 自带工具链（`clang++` 20，`x86_64-w64-mingw32`，`-std=c++23`）链接 `windhawk.lib` 编译通过，并在 Windows 11 build `26300` + Windhawk 1.7.3 实测运行。
+
+本地复现编译（默认使用 `C:\Program Files\Windhawk`，输出到 `tmp/scratch/desktop-berths.dll`）：
+
+```powershell
+pwsh -NoProfile -File scripts/build.ps1
+```
+
+可用 `-WindhawkRoot` 指定 Windhawk 安装目录、`-OutFile` 指定输出路径。
+
+变更记录见 [CHANGELOG.md](./CHANGELOG.md)。

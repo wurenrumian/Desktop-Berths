@@ -2,7 +2,7 @@
 // @id              desktop-berths
 // @name            Desktop Berths
 // @description     Keeps pinned apps static (or hidden) and centers running apps grouped by virtual desktop (Windows 11, left or centered taskbar).
-// @version         0.1.5
+// @version         0.1.6
 // @author          wurenrumian
 // @github          https://github.com/wurenrumian
 // @homepage        https://github.com/wurenrumian/Desktop-Berths
@@ -54,6 +54,12 @@ Separates **pinned** and **running** apps on the Windows 11 taskbar:
   separate left and middle pills.
 - Do not combine with other mods that reposition or resize taskbar buttons
   (e.g. `Taskbar Split`, `Taskbar Start Button Centered Origin`).
+- Pinned apps that are running show a static proxy icon in the pinned zone;
+  clicking it activates/switches to the app, but middle-click (new instance)
+  and right-click jump lists are only available on its native button in the
+  running zone.
+- Dragging a button to another desktop group moves **all** windows of that app
+  (including windows on other desktops) to the target desktop.
 
 ## License & Credits
 
@@ -191,6 +197,17 @@ std::atomic<bool> g_layoutActive{false};
 std::atomic<bool> g_layoutCentered{false};
 std::atomic<HWND> g_taskbarWindow{nullptr};
 std::atomic<bool> g_taskbarSubclassed{false};
+
+// Incremented on every refresh/settings change so cached lookups (desktop
+// groups, proxy visuals, tile styles) are recomputed on the next pass.
+int g_cacheGeneration = 1;
+
+// Layout / gesture constants (DIPs unless noted).
+constexpr double kOffscreenX = -10000.0;
+constexpr double kStartLeftGuardX = 120.0;
+constexpr double kTrayGapDip = 8.0;
+constexpr double kDragThresholdDip = 5.0;
+constexpr double kHitSlopDip = 24.0;
 
 bool ReadTaskbarCentered() {
     DWORD val = 1;  // Windows 11 defaults to centered when TaskbarAl is absent
@@ -1299,6 +1316,7 @@ struct SuppressedButton {
     winrt::weak_ref<FrameworkElement> button;
     std::vector<winrt::weak_ref<FrameworkElement>> parts;
     std::vector<void*> partAbis;
+    bool scanned = false;
 };
 
 std::unordered_map<void*, SuppressedButton> g_suppressed;
@@ -1311,6 +1329,7 @@ void RestoreSuppressedButton(SuppressedButton& entry) {
     }
     entry.parts.clear();
     entry.partAbis.clear();
+    entry.scanned = false;
 }
 
 void RestoreAllSuppressed() {
@@ -1473,31 +1492,45 @@ void PruneDeadButtonAnims() {
 }
 
 void SuppressButtonIndicators(FrameworkElement const& button) {
-    void* key = winrt::get_abi(button);
-    auto iconPanel = FindChildByName(button, L"IconPanel");
-    if (!iconPanel) iconPanel = button;
-
-    auto& entry = g_suppressed[key];
+    auto& entry = g_suppressed[winrt::get_abi(button)];
     if (!entry.button.get()) entry.button = button;
 
-    // Keep BackgroundElement untouched so Taskbar Styler themes (e.g. Matter,
-    // Squircle) preserve every pinned button's native rounded tile styling.
-    static constexpr wchar_t kNames[][24] = {
-        L"RunningIndicator", L"ProgressIndicator", L"MultiWindowElement"};
+    // The indicator elements are static template parts: scan for them once per
+    // suppression entry instead of walking the subtree on every visual-state
+    // update.
+    if (!entry.scanned) {
+        entry.scanned = true;
+        auto iconPanel = FindChildByName(button, L"IconPanel");
+        if (!iconPanel) iconPanel = button;
 
-    for (auto const& name : kNames) {
-        auto found = FindChildByName(iconPanel, name);
-        if (!found && iconPanel != button) found = FindChildByName(button, name);
-        if (!found) continue;
+        // Keep BackgroundElement untouched so Taskbar Styler themes (e.g.
+        // Matter, Squircle) preserve every pinned button's native rounded tile
+        // styling.
+        static constexpr wchar_t kNames[][24] = {
+            L"RunningIndicator", L"ProgressIndicator", L"MultiWindowElement"};
 
-        void* abi = winrt::get_abi(found);
-        bool tracked = std::find(entry.partAbis.begin(), entry.partAbis.end(),
-                                 abi) != entry.partAbis.end();
-        if (!tracked) {
-            entry.partAbis.push_back(abi);
-            entry.parts.push_back(found);
+        for (auto const& name : kNames) {
+            auto found = FindChildByName(iconPanel, name);
+            if (!found && iconPanel != button) {
+                found = FindChildByName(button, name);
+            }
+            if (!found) continue;
+
+            void* abi = winrt::get_abi(found);
+            bool tracked = std::find(entry.partAbis.begin(),
+                                     entry.partAbis.end(),
+                                     abi) != entry.partAbis.end();
+            if (!tracked) {
+                entry.partAbis.push_back(abi);
+                entry.parts.push_back(found);
+            }
         }
-        SetElementVisualOpacity(found, 0.0f);
+    }
+
+    for (auto const& part : entry.parts) {
+        if (auto element = part.get()) {
+            SetElementVisualOpacity(element, 0.0f);
+        }
     }
 }
 
@@ -1979,6 +2012,41 @@ struct PinnedProxyItem {
     std::wstring tooltip;
 };
 
+struct ProxyVisualCacheEntry {
+    int generation = -1;
+    media::ImageSource iconSource{nullptr};
+    double iconWidth = 24.0;
+    double iconHeight = 24.0;
+    ButtonTileStyle tile;
+    std::wstring tooltip;
+};
+
+std::unordered_map<void*, ProxyVisualCacheEntry> g_proxyVisualCache;
+
+// Tile style, icon and tooltip come from the native button's visual tree.
+// Cache them per button + cache generation: ExtractButtonIcon/ExtractButtonTileStyle
+// walk the subtree and used to run for every proxy on every layout frame.
+ProxyVisualCacheEntry const& GetProxyVisual(FrameworkElement const& button) {
+    void* key = winrt::get_abi(button);
+    auto it = g_proxyVisualCache.find(key);
+    if (it != g_proxyVisualCache.end() &&
+        it->second.generation == g_cacheGeneration) {
+        return it->second;
+    }
+    ProxyVisualCacheEntry entry;
+    entry.generation = g_cacheGeneration;
+    ExtractButtonIcon(button, entry.iconSource, entry.iconWidth,
+                      entry.iconHeight);
+    entry.tile = ExtractButtonTileStyle(button);
+    try {
+        auto name = Automation::AutomationProperties::GetName(button);
+        entry.tooltip.assign(name.c_str(), name.size());
+    } catch (...) {
+    }
+    return g_proxyVisualCache.insert_or_assign(key, std::move(entry))
+        .first->second;
+}
+
 struct PinnedProxySlot {
     Controls::Border host{nullptr};
     Controls::Border tile{nullptr};
@@ -2414,7 +2482,10 @@ int HitTestDesktopZone(double x, DesktopGroupZone* outZone = nullptr) {
     // Forgiving nearest-group match inside gaps between visible groups.
     const DesktopGroupZone* first = &g_desktopZones.front();
     const DesktopGroupZone* last = &g_desktopZones.back();
-    if (x < first->startX - 24.0 || x > last->endX + 24.0) return -1;
+    if (x < first->startX - kHitSlopDip ||
+        x > last->endX + kHitSlopDip) {
+        return -1;
+    }
     const DesktopGroupZone* best = nullptr;
     double bestDist = 1e9;
     for (auto const& z : g_desktopZones) {
@@ -2452,7 +2523,25 @@ std::wstring ButtonAppId(FrameworkElement const& element) {
 
 // Per-desktop in-memory running order learned from drag-reordering in the
 // running zone. Unknown/new apps keep their native order after known ones.
-std::unordered_map<int, std::vector<std::wstring>> g_groupOrder;
+// Keyed by desktop GUID so reordering/removing desktops cannot attach learned
+// order to a different desktop.
+using GroupOrderKey = std::wstring;
+
+const DesktopList& GetDesktopList();
+
+GroupOrderKey GroupOrderKeyFor(const DesktopList& list, int desktopGroup) {
+    if (desktopGroup >= 0 &&
+        static_cast<size_t>(desktopGroup) < list.ids.size()) {
+        return std::wstring(
+            reinterpret_cast<wchar_t const*>(&list.ids[desktopGroup]),
+            sizeof(GUID) / sizeof(wchar_t));
+    }
+    wchar_t buffer[16];
+    swprintf_s(buffer, L"#%d", desktopGroup);
+    return buffer;
+}
+
+std::unordered_map<GroupOrderKey, std::vector<std::wstring>> g_groupOrder;
 
 struct DragSlotInfo {
     std::wstring appId;
@@ -2484,7 +2573,8 @@ struct DragGesture {
     std::wstring appId;
     HWND prevForeground = nullptr;
     std::vector<DragSlotInfo> groupSlots;
-    std::unordered_map<int, std::vector<std::wstring>> originalGroupOrders;
+    std::unordered_map<GroupOrderKey, std::vector<std::wstring>>
+        originalGroupOrders;
 };
 
 DragGesture g_dragGesture;
@@ -2733,9 +2823,11 @@ void UpdateDragVisual(double pointerX) {
             int targetIndex = ComputeReorderTargetIndex(
                 g_dragGesture.groupSlots, g_dragGesture.sourceIndex, pointerX);
             if (targetIndex != g_dragGesture.lastPreviewIndex) {
-                g_groupOrder[g_dragGesture.sourceGroup] = BuildReorderedAppIds(
-                    g_dragGesture.groupSlots, g_dragGesture.sourceIndex,
-                    targetIndex);
+                g_groupOrder[GroupOrderKeyFor(GetDesktopList(),
+                                              g_dragGesture.sourceGroup)] =
+                    BuildReorderedAppIds(g_dragGesture.groupSlots,
+                                         g_dragGesture.sourceIndex,
+                                         targetIndex);
                 g_dragGesture.lastPreviewIndex = targetIndex;
                 RequestRefresh();
             }
@@ -2982,7 +3074,7 @@ HRESULT WINAPI PointerMoved_Hook(void* self, void* rawArgs) {
         }
         double x = args.GetCurrentPoint(content).Position().X;
         if (!g_dragGesture.dragged &&
-            std::abs(x - g_dragGesture.originX) < 5.0) {
+            std::abs(x - g_dragGesture.originX) < kDragThresholdDip) {
             return S_OK;
         }
         if (!g_dragGesture.dragged) {
@@ -3137,11 +3229,10 @@ struct ButtonInfoCacheEntry {
     int pinned = -1;
     bool hasWindows = false;
     int desktopGroup = kTailGroupKey;
+    ULONGLONG resolvedAt = 0;
+    std::vector<HWND> windows;
 };
 
-// Incremented on every refresh/timer change so cached desktop lookups are
-// recomputed on the next layout pass.
-int g_cacheGeneration = 1;
 std::unordered_map<void*, ButtonInfoCacheEntry> g_buttonInfoCache;
 DesktopList g_desktopList;
 int g_desktopListGeneration = -1;
@@ -3157,6 +3248,7 @@ const DesktopList& GetDesktopList() {
 void InvalidateCache() {
     g_cacheGeneration++;
     g_buttonInfoCache.clear();
+    g_proxyVisualCache.clear();
 }
 
 struct ResolvedButton {
@@ -3193,24 +3285,33 @@ ResolvedButton ResolveButton(FrameworkElement const& button, bool useCache,
     result.itemAbi = itemAbi;
     result.pinned = ReadPinnedFromItem(item);
 
+    std::vector<HWND> resolvedWindowList;
     bool resolvedWindows = false;
     if (needWindows && IsViewModelBridgeAvailable() &&
         kind != ViewModelKind::kNone) {
-        std::vector<HWND> windows;
         // Resolve windows for all running buttons (including running pinned
         // apps) so their native buttons can be grouped by virtual desktop in
         // the middle zone.
-        if (ResolveButtonWindows(item, kind, windows) && !windows.empty()) {
+        if (ResolveButtonWindows(item, kind, resolvedWindowList) &&
+            !resolvedWindowList.empty()) {
             result.desktopGroup =
-                DesktopGroupForWindows(windows, GetDesktopList());
+                DesktopGroupForWindows(resolvedWindowList, GetDesktopList());
             resolvedWindows = true;
         }
     }
 
     if (useCache && itemAbi) {
-        g_buttonInfoCache[key] = ButtonInfoCacheEntry{
-            g_cacheGeneration, itemAbi, result.pinned,
-            resolvedWindows, result.desktopGroup};
+        ButtonInfoCacheEntry entry;
+        entry.generation = g_cacheGeneration;
+        entry.itemAbi = itemAbi;
+        entry.pinned = result.pinned;
+        entry.hasWindows = resolvedWindows;
+        entry.desktopGroup = result.desktopGroup;
+        entry.resolvedAt = GetTickCount64();
+        if (resolvedWindows) {
+            entry.windows = std::move(resolvedWindowList);
+        }
+        g_buttonInfoCache[key] = std::move(entry);
     }
     return result;
 }
@@ -3237,11 +3338,11 @@ bool TaskbarLayoutSupported(FrameworkElement const& content,
         for (auto const& button : systemButtons) {
             if (GetSystemButtonKind(button) == SystemButtonKind::Start) {
                 double x = ElementX(button, content);
-                if (x > 120.0) {
+                if (x > kStartLeftGuardX) {
                     static std::atomic<bool> loggedStartX;
                     if (!loggedStartX.exchange(true)) {
-                        Wh_Log(L"Desktop Berths: StartButton X=%.1f > 120 (TaskbarAl=0); staying native",
-                               x);
+                        Wh_Log(L"Desktop Berths: StartButton X=%.1f > %.1f (TaskbarAl=0); staying native",
+                               x, kStartLeftGuardX);
                     }
                     return false;
                 }
@@ -3326,7 +3427,10 @@ bool BuildLayoutPlan() {
         std::vector<FrameworkElement> systemButtons;
         FrameworkElement overflowElement{nullptr};
         FrameworkElement trayExtensionElement{nullptr};
-        taskButtons.reserve(children.size());
+        // +1 for the overflow button appended after the loop: runningButtons/
+        // pinnedSlots store ButtonInfo* into this vector, so it must never
+        // reallocate while those pointers are live.
+        taskButtons.reserve(children.size() + 1);
 
         for (auto const& child : children) {
             if (child.Visibility() != Visibility::Visible) continue;
@@ -3399,7 +3503,7 @@ bool BuildLayoutPlan() {
         }
         double widgetsLeft = 0.0;
         ReserveNativeWidgets(content, contentW, widgetsLeft, rightEdge);
-        rightEdge -= 8.0;  // tray gap
+        rightEdge -= kTrayGapDip;
         double leftEdge =
             centered ? widgetsLeft : std::max(systemWidth, widgetsLeft);
         if (rightEdge <= leftEdge) {
@@ -3463,9 +3567,11 @@ bool BuildLayoutPlan() {
         for (auto* button : runningButtons) {
             groupsByKey[button->desktopGroup].push_back(button);
         }
+        const auto& desktopList = GetDesktopList();
         // Apply in-memory drag-reordered app order within each desktop group.
         for (auto& [key, buttons] : groupsByKey) {
-            auto orderIt = g_groupOrder.find(key);
+            auto orderIt =
+                g_groupOrder.find(GroupOrderKeyFor(desktopList, key));
             if (orderIt == g_groupOrder.end()) continue;
             SortByAppOrder(buttons, orderIt->second,
                            [](ButtonInfo* button) -> std::wstring const& {
@@ -3473,7 +3579,6 @@ bool BuildLayoutPlan() {
                            });
         }
 
-        const auto& desktopList = GetDesktopList();
         std::map<int, std::vector<ButtonInfo*>> orderedGroups;
         if (g_settings.showEmptyDesktops.load() && !desktopList.ids.empty()) {
             for (size_t i = 0; i < desktopList.ids.size(); ++i) {
@@ -3599,14 +3704,14 @@ bool BuildLayoutPlan() {
         ButtonTileStyle sharedTileStyle;
         for (auto const& slot : pinnedSlots) {
             if (!slot.isProxy && slot.button && slot.button->element) {
-                sharedTileStyle = ExtractButtonTileStyle(slot.button->element);
+                sharedTileStyle = GetProxyVisual(slot.button->element).tile;
                 if (sharedTileStyle.hasTile) break;
             }
         }
         if (!sharedTileStyle.hasTile) {
             for (auto const& sb : systemButtons) {
                 if (GetSystemButtonKind(sb) == SystemButtonKind::Start) {
-                    sharedTileStyle = ExtractButtonTileStyle(sb);
+                    sharedTileStyle = GetProxyVisual(sb).tile;
                     if (sharedTileStyle.hasTile) break;
                 }
             }
@@ -3630,8 +3735,8 @@ bool BuildLayoutPlan() {
                     // Moving the rect off-screen hides the pinned section
                     // without mutating Visibility/ItemsRepeater layout or
                     // Windows' pins.
-                    PlanElement(slot.button->element, -10000.0 - repeaterX,
-                                PlanZone::Offscreen);
+                    PlanElement(slot.button->element,
+                                kOffscreenX - repeaterX, PlanZone::Offscreen);
                 }
             } else {
                 pinnedProxyCount++;
@@ -3642,18 +3747,14 @@ bool BuildLayoutPlan() {
                     proxy.x = pinnedCursor + VisualShiftX(slot.button->element);
                     proxy.width = slotWidth;
                     proxy.height = slot.button->element.ActualHeight();
-                    proxy.tile = sharedTileStyle.hasTile
-                                     ? sharedTileStyle
-                                     : ExtractButtonTileStyle(
-                                           slot.button->element);
-                    ExtractButtonIcon(slot.button->element, proxy.iconSource,
-                                      proxy.iconWidth, proxy.iconHeight);
-                    try {
-                        proxy.tooltip =
-                            Automation::AutomationProperties::GetName(
-                                slot.button->element);
-                    } catch (...) {
-                    }
+                    auto const& visual =
+                        GetProxyVisual(slot.button->element);
+                    proxy.tile = sharedTileStyle.hasTile ? sharedTileStyle
+                                                         : visual.tile;
+                    proxy.iconSource = visual.iconSource;
+                    proxy.iconWidth = visual.iconWidth;
+                    proxy.iconHeight = visual.iconHeight;
+                    proxy.tooltip = visual.tooltip;
                     g_planResult.pinnedProxies.push_back(std::move(proxy));
                 }
             }
@@ -3864,6 +3965,33 @@ HRESULT WINAPI ElementArrange_Hook(void* self,
     return hr;
 }
 
+// vtable slot 92 is an undocumented layout detail of Windows.UI.Xaml's
+// UIElement. Verify the slot still points at executable code inside
+// Windows.UI.Xaml.dll before hooking it, so a future layout change degrades to
+// the native taskbar instead of patching an arbitrary function.
+bool IsValidArrangeTarget(void* fn) {
+    if (!fn) return false;
+    HMODULE xamlModule = GetModuleHandleW(L"Windows.UI.Xaml.dll");
+    if (!xamlModule) return false;
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(fn), &module) ||
+        module != xamlModule) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(fn, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & PAGE_GUARD) != 0) {
+        return false;
+    }
+    constexpr DWORD kExecutable = PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                                  PAGE_EXECUTE_READWRITE |
+                                  PAGE_EXECUTE_WRITECOPY;
+    return (mbi.Protect & kExecutable) != 0;
+}
+
 bool EnsureArrangeHook() {
     if (ElementArrange_Original) return true;
     if (g_unloading) return false;
@@ -3871,7 +3999,17 @@ bool EnsureArrangeHook() {
         Shapes::Rectangle rectangle;
         IUIElement element = rectangle;
         auto vtable = *reinterpret_cast<void***>(winrt::get_abi(element));
-        auto arrange = reinterpret_cast<ElementArrange_t>(vtable[92]);
+        void* arrangePtr = vtable[92];
+        if (!IsValidArrangeTarget(arrangePtr)) {
+            static std::atomic<bool> loggedInvalid;
+            if (!loggedInvalid.exchange(true)) {
+                Wh_Log(L"Desktop Berths: UIElement::Arrange slot %p failed "
+                       L"validation (build=%lu); staying native",
+                       arrangePtr, vd_move::GetRealWindowsBuild());
+            }
+            return false;
+        }
+        auto arrange = reinterpret_cast<ElementArrange_t>(arrangePtr);
         if (!WindhawkUtils::SetFunctionHook(arrange, ElementArrange_Hook,
                                             &ElementArrange_Original)) {
             Wh_Log(L"Desktop Berths: SetFunctionHook(UIElement::Arrange) failed");
@@ -4004,7 +4142,7 @@ void ApplyPostArrangePlan() {
         g_pendingOverlays.showSeparators =
             g_settings.separatorLine.load() && content != nullptr;
         g_pendingOverlays.separatorPositions =
-            g_planResult.separatorPositions;
+            std::move(g_planResult.separatorPositions);
         g_pendingOverlays.showProxies =
             content != nullptr && !pinnedHidden;
         g_pendingOverlays.pinnedProxies =
@@ -4163,21 +4301,43 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* self) {
         if (!element) return;
 
         bool running = ButtonIsRunning(element);
-        g_buttonInfoCache.erase(winrt::get_abi(element));
-        auto resolved = ResolveButton(element, true, running);
-        int pinned = resolved.pinned;
-        if (pinned < 0 && !running) pinned = 1;
-
-        for (auto it = g_lastRunningState.begin();
-             it != g_lastRunningState.end();) {
-            if (!it->second.element.get()) {
-                it = g_lastRunningState.erase(it);
-            } else {
-                ++it;
+        void* abiKey = winrt::get_abi(element);
+        int pinned = -1;
+        bool haveCachedPinned = false;
+        auto stateIt = g_lastRunningState.find(self);
+        if (stateIt != g_lastRunningState.end() &&
+            stateIt->second.element.get() == element &&
+            stateIt->second.running == running) {
+            auto cacheIt = g_buttonInfoCache.find(abiKey);
+            if (cacheIt != g_buttonInfoCache.end() &&
+                cacheIt->second.generation == g_cacheGeneration) {
+                // Same element and running state with a valid cache entry:
+                // skip the view-model/window re-resolution that used to run
+                // on every hover/press/progress visual-state update.
+                pinned = stateIt->second.pinned;
+                haveCachedPinned = true;
             }
         }
-        auto [entry, inserted] =
-            g_lastRunningState.emplace(self, RunningStateCache{element, running, pinned});
+        if (!haveCachedPinned) {
+            g_buttonInfoCache.erase(abiKey);
+            auto resolved = ResolveButton(element, true, running);
+            pinned = resolved.pinned;
+        }
+        if (pinned < 0 && !running) pinned = 1;
+
+        static uint32_t s_pruneTick = 0;
+        if ((++s_pruneTick & 0x7F) == 0) {
+            for (auto it = g_lastRunningState.begin();
+                 it != g_lastRunningState.end();) {
+                if (!it->second.element.get()) {
+                    it = g_lastRunningState.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        auto [entry, inserted] = g_lastRunningState.emplace(
+            self, RunningStateCache{element, running, pinned});
         if (inserted || entry->second.element.get() != element ||
             entry->second.running != running ||
             entry->second.pinned != pinned) {
@@ -4205,9 +4365,10 @@ std::wstring ComputeLayoutSignature() {
     std::wstring signature;
     try {
         auto list = ReadDesktopList();
-        wchar_t buffer[128];
-        swprintf_s(buffer, L"T%d|D%zu:%d|", ReadTaskbarCentered() ? 1 : 0,
-                   list.ids.size(), list.CurrentIndex());
+        wchar_t buffer[160];
+        swprintf_s(buffer, L"T%d|L%d|D%zu:%d|", ReadTaskbarCentered() ? 1 : 0,
+                   ReadSystemUsesLightTheme(false) ? 1 : 0, list.ids.size(),
+                   list.CurrentIndex());
         signature += buffer;
         for (auto const& id : list.ids) {
             signature.append(reinterpret_cast<wchar_t const*>(&id),
@@ -4217,13 +4378,42 @@ std::wstring ComputeLayoutSignature() {
         auto repeater = GetTaskbarRepeater();
         if (!repeater) return signature;
         auto children = RepeaterElements(repeater);
+        ULONGLONG now = GetTickCount64();
         for (auto const& child : children) {
             if (!IsTaskButton(child)) continue;
             bool running = ButtonIsRunning(child);
-            auto resolved = ResolveButton(child, false, running);
-            swprintf_s(buffer, L"|%p:%d:%d:%d", winrt::get_abi(child),
-                       running ? 1 : 0, resolved.pinned,
-                       resolved.desktopGroup);
+            void* key = winrt::get_abi(child);
+            winrt::Windows::Foundation::IInspectable item =
+                GetButtonItem(child);
+            void* itemAbi =
+                item ? winrt::get_abi(
+                           item.as<winrt::Windows::Foundation::IUnknown>())
+                     : nullptr;
+            int pinned = -1;
+            int group = kTailGroupKey;
+            auto cacheIt = itemAbi ? g_buttonInfoCache.find(key)
+                                   : g_buttonInfoCache.end();
+            bool cacheHit =
+                cacheIt != g_buttonInfoCache.end() &&
+                cacheIt->second.generation == g_cacheGeneration &&
+                cacheIt->second.itemAbi == itemAbi &&
+                cacheIt->second.hasWindows;
+            if (cacheHit && now - cacheIt->second.resolvedAt < 5000) {
+                // Cheap tick: only re-check the virtual desktop of the cached
+                // top-level windows (VDM queries) instead of re-resolving the
+                // view-model bridge and pinned state every second.
+                pinned = cacheIt->second.pinned;
+                group = DesktopGroupForWindows(cacheIt->second.windows, list);
+            } else {
+                if (cacheIt != g_buttonInfoCache.end()) {
+                    g_buttonInfoCache.erase(cacheIt);
+                }
+                auto resolved = ResolveButton(child, true, running);
+                pinned = resolved.pinned;
+                group = resolved.desktopGroup;
+            }
+            swprintf_s(buffer, L"|%p:%d:%d:%d", key, running ? 1 : 0, pinned,
+                       group);
             signature += buffer;
         }
     } catch (...) {
@@ -4284,6 +4474,9 @@ void ResetRuntimeState(HWND window, bool clearingWindow) {
     g_prevPlan.clear();
     g_havePrevPlan = false;
     g_lastRunningLayoutKey = 0;
+    g_lastSignature.clear();
+    g_buttonInfoCache.clear();
+    g_proxyVisualCache.clear();
     g_groupOrder.clear();
     g_dragHighlight.Cleanup();
     g_desktopZones.clear();
@@ -4392,11 +4585,7 @@ HWND EnsureTaskbarWindow() {
         WindhawkUtils::SetWindowSubclassFromAnyThread(window,
                                                       TaskbarSubclassProc, 0)) {
         g_taskbarSubclassed = true;
-        if (g_unloading && g_taskbarSubclassed.exchange(false)) {
-            WindhawkUtils::RemoveWindowSubclassFromAnyThread(window,
-                                                             TaskbarSubclassProc);
-        }
-        if (!g_unloading && !g_timerInstalled.exchange(true)) {
+        if (!g_timerInstalled.exchange(true)) {
             SetTimer(window, kRefreshTimerId, kRefreshTimerIntervalMs, nullptr);
         }
     }
@@ -4638,10 +4827,6 @@ void Wh_ModAfterInit() {
         WindhawkUtils::SetWindowSubclassFromAnyThread(window,
                                                       TaskbarSubclassProc, 0)) {
         g_taskbarSubclassed = true;
-        if (g_unloading && g_taskbarSubclassed.exchange(false)) {
-            WindhawkUtils::RemoveWindowSubclassFromAnyThread(window,
-                                                             TaskbarSubclassProc);
-        }
     }
     Wh_Log(L"Desktop Berths: afterInit win=%p sub=%d viewHooks=%d",
            window, g_taskbarSubclassed.load() ? 1 : 0,
@@ -4659,7 +4844,14 @@ void Wh_ModBeforeUninit() {
     g_unloading = true;
     HWND window = g_taskbarWindow;
     if (window && g_taskbarSubclassed) {
-        SendMessageW(window, RestoreMessage(), 0, 0);
+        DWORD_PTR result = 0;
+        SetLastError(0);
+        if (!SendMessageTimeoutW(window, RestoreMessage(), 0, 0,
+                                 SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000,
+                                 &result)) {
+            Wh_Log(L"Desktop Berths: restore message timed out (err=%lu)",
+                   GetLastError());
+        }
     }
     if (window && g_taskbarSubclassed.exchange(false)) {
         WindhawkUtils::RemoveWindowSubclassFromAnyThread(window,
@@ -4671,6 +4863,7 @@ void Wh_ModUninit() {
     g_suppressed.clear();
     g_lastRunningState.clear();
     g_buttonInfoCache.clear();
+    g_proxyVisualCache.clear();
     g_groupOrder.clear();
     g_dragGesture = DragGesture{};
     g_dragSettle = DragSettle{};
