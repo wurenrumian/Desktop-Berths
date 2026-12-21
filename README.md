@@ -39,12 +39,12 @@
 
 ## 工作方式
 
-- **固定区与静态代理**：未运行的固定应用保留原生按钮（只隐藏 `RunningIndicator`、`ProgressIndicator`、`MultiWindowElement`，保留 `BackgroundElement` 以兼容主题）；**已运行的固定应用**把原生按钮移到中间运行区（完整保留悬停预览、跳转列表、进度条和活跃下划线），并在原固定槽位渲染一个克隆同款 `BackgroundElement` 的静态代理图标。点击代理图标会优先切回前台，跨桌面窗口通过 UI Automation `Invoke` 交由 Explorer 切换桌面并聚焦。
+- **固定区与静态代理**：未运行的固定应用保留原生按钮（只隐藏 `RunningIndicator`、`ProgressIndicator`、`MultiWindowElement`，保留 `BackgroundElement` 以兼容主题）；**已运行的固定应用**把原生按钮移到中间运行区（完整保留悬停预览、跳转列表、进度条和活跃下划线），并在原固定槽位渲染一个克隆同款 `BackgroundElement` 的静态代理图标。点击代理图标会优先切回前台，跨桌面窗口通过 UI Automation `Invoke` 交由 Explorer 切换桌面并聚焦。固定区严格保持 Windows 原生顺序以对齐 `Win + 1..9`（暂不支持直接拖拽重排；如需调整固定顺序，临时禁用插件后在原生任务栏拖动即可）。
 - **运行区与分组**：包含所有运行中的应用按钮，相对整个 `Shell_TrayWnd` 宽度居中（空间不足时平滑贴靠固定区或托盘不重叠），按虚拟桌面序号升序分组；同组内保持原生顺序。
 - **多窗口与降级**：多窗口应用仍按 Windows 原生分组策略合并；若窗口分布在多个桌面，归入**序号最小**的桌面组。窗口归属查询失败时回退 `IsWindowOnCurrentVirtualDesktop` 归入当前桌面组，仍失败则归入末尾组，不会丢按钮。
 - **虚拟桌面映射与拖拽移窗**：读取与分组仅使用公开 COM 接口 `IVirtualDesktopManager`（`GetWindowDesktopId` / `IsWindowOnCurrentVirtualDesktop`）加只读注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops` 的 `VirtualDesktopIDs` / `CurrentVirtualDesktop`。**拖拽跨组移窗**（`dragToMoveDesktop`）按需懒加载内部 COM 接口（`ImmersiveShell` → `IApplicationViewCollection` + `IVirtualDesktopManagerInternal::MoveViewToDesktop` / `SwitchDesktop`，按 Windows build 匹配 IID/槽位）；若原焦点就在被移动的应用上，会跟随切换到目标桌面并保持聚焦；若未来系统更新导致接口不可用，自动降级并记日志，不影响核心分组与布局。
 - **刷新时机**：桌面切换通过 `CTaskBand::CurrentVirtualDesktopChanged` 即时刷新；按钮状态变化由 `TaskListButton::UpdateVisualStates` 触发；跨桌面移窗与桌面增删由每秒一次的轻量签名轮询覆盖。
-- **动画与拖拽**：运行区内部（启动/关闭未固定应用、桌面分组变化、拖拽重排）保留系统原生重排动画；跨区（固定区 ↔ 运行区、固定区显示/隐藏）仅对跳区按钮重置 `Translation` 并直接落位，避免图标横跨任务栏飞移或残留旧平移量导致图标重叠。拖拽运行区按钮时仅临时接管被拖按钮的动画，图标 1:1 跟随指针、相邻按钮用原生动画让位，松开后平滑滑入目标槽位；普通点击仍走原生点击路径。
+- **动画与拖拽**：运行区内部（启动/关闭未固定应用、桌面分组变化、拖拽重排）保留系统原生重排动画；跨区（固定区 ↔ 运行区、固定区显示/隐藏）仅对跳区按钮重置 `Translation` 并直接落位，避免图标横跨任务栏飞移或残留旧平移量导致图标重叠。拖拽运行区按钮时仅临时接管被拖按钮的动画，图标 1:1 跟随指针、相邻按钮用原生动画让位，松开后直接落位并恢复原生动画；普通点击仍走原生点击路径。
 
 ## 兼容性
 
