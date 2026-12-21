@@ -13,6 +13,20 @@ A Windows 11 [Windhawk](https://windhawk.net/) mod that separates **pinned taskb
 [Start] [Pinned apps (static, no running indicator)]     [Desktop 1 running | Desktop 2 running | ...]     [System tray]
 ```
 
+## Screenshots
+
+Windows 11 default theme, left-aligned taskbar (pinned zone on the left, running zone centered and grouped by virtual desktop):
+
+![Windows 11 default theme, left-aligned taskbar](https://raw.githubusercontent.com/wurenrumian/Desktop-Berths/main/assets/screenshots/windows-default-left.png)
+
+Windows 11 default theme, centered taskbar:
+
+![Windows 11 default theme, centered taskbar](https://raw.githubusercontent.com/wurenrumian/Desktop-Berths/main/assets/screenshots/windows-default-centered.png)
+
+Matter theme, centered taskbar:
+
+![Matter theme, centered taskbar](https://raw.githubusercontent.com/wurenrumian/Desktop-Berths/main/assets/screenshots/matter-centered.png)
+
 ## Requirements
 
 - Windows 11 x64 or ARM64 (Windows 10 is not supported).

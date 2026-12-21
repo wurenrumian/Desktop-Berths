@@ -14,6 +14,7 @@
 - 新增 ARM64 `TaskbarHost::FrameHeight` 解码分支（参考 `taskbar-multirow`），README 支持架构更新为 x64 / ARM64。
 - 缓存补齐对象身份校验（`g_suppressed`、`g_proxyVisualCache`、`g_buttonInfoCache`），避免按钮地址复用命中旧条目；布局容器改为任务栏线程全局，避免 `thread_local` 卸载泄漏。
 - README（中/英/内嵌）补充与 Taskbar Split / Taskbar collapse to running apps / Taskbar Zones 的区别，以及 `dragToMoveDesktop` 关闭后同组重排仍生效、重启 Explorer 后重置的说明。
+- README 新增三张裁剪后的任务栏截图（`assets/screenshots/`）：Windows 默认主题左对齐、Windows 默认主题居中、Matter 主题居中。
 
 ## [0.1.6] - 2026-12-21
 

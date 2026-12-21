@@ -13,6 +13,20 @@
 [开始] [固定应用（静态，无运行指示）]     [桌面 1 运行应用 | 桌面 2 运行应用 | …]     [系统托盘]
 ```
 
+## 截图
+
+Windows 11 默认主题，左对齐任务栏（固定区在左，运行区按虚拟桌面分组居中）：
+
+![Windows 11 默认主题，左对齐任务栏](https://raw.githubusercontent.com/wurenrumian/Desktop-Berths/main/assets/screenshots/windows-default-left.png)
+
+Windows 11 默认主题，居中任务栏：
+
+![Windows 11 默认主题，居中任务栏](https://raw.githubusercontent.com/wurenrumian/Desktop-Berths/main/assets/screenshots/windows-default-centered.png)
+
+Matter 主题，居中任务栏：
+
+![Matter 主题，居中任务栏](https://raw.githubusercontent.com/wurenrumian/Desktop-Berths/main/assets/screenshots/matter-centered.png)
+
 ## 前置条件
 
 - Windows 11 x64 / ARM64（不支持 Windows 10）。
