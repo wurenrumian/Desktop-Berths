@@ -32,6 +32,14 @@ Separates **pinned** and **running** apps on the Windows 11 taskbar:
   window(s) to that desktop (when enabled). If the moved app had focus, the
   active desktop follows it.
 
+## Screenshots
+
+![Windows 11 default theme, left-aligned taskbar](https://raw.githubusercontent.com/wurenrumian/Desktop-Berths/main/assets/screenshots/windows-default-left.png)
+
+![Windows 11 default theme, centered taskbar](https://raw.githubusercontent.com/wurenrumian/Desktop-Berths/main/assets/screenshots/windows-default-centered.png)
+
+![Matter theme, centered taskbar](https://raw.githubusercontent.com/wurenrumian/Desktop-Berths/main/assets/screenshots/matter-centered.png)
+
 ## Requirements
 
 - Windows 11 (x64 or ARM64), primary horizontal bottom taskbar (**Left** or
