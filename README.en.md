@@ -15,7 +15,7 @@ A Windows 11 [Windhawk](https://windhawk.net/) mod that separates **pinned taskb
 
 ## Requirements
 
-- Windows 11 x64 (Windows 10 is not supported).
+- Windows 11 x64 or ARM64 (Windows 10 is not supported).
 - Primary taskbar at the bottom and horizontal (supports **Left** and **Centered** alignment; vertical, top, or unknown custom right-aligned Start keeps the native layout without side effects); secondary taskbars stay native.
 - **Windows setting**: `Settings → System → Multitasking → Desktops → On the taskbar, show all open windows` set to **On all desktops**.
 
@@ -37,7 +37,7 @@ A Windows 11 [Windhawk](https://windhawk.net/) mod that separates **pinned taskb
 | `groupSeparator` | `line` / `gap` | `line` | Spacing plus a soft hairline between virtual-desktop groups, or spacing only. |
 | `separatorColor` | `auto` / `light` / `dark` | `auto` | Separator color: `auto` follows the system taskbar light/dark theme, or pick a fixed light/dark line. |
 | `showEmptyDesktops` | `bool` | `false` | Show placeholder slots (spacing and separators included) for virtual desktops with no running windows; off hides them completely. |
-| `dragToMoveDesktop` | `bool` | `true` | While dragging a running-zone icon: dropping it within the same desktop group reorders the group (remembered for the session); dragging over another desktop group highlights it and dropping moves all windows of that app to the target desktop (focus follows if the moved app was focused). |
+| `dragToMoveDesktop` | `bool` | `true` | While dragging a running-zone icon: dropping it within the same desktop group reorders the group (available in every mode, order remembered until Explorer restarts); dragging over another desktop group highlights it and dropping moves all windows of that app to the target desktop (focus follows if the moved app was focused). Turning this off only disables cross-desktop moving; same-group reordering keeps working. |
 
 ## How it works
 
@@ -47,6 +47,12 @@ A Windows 11 [Windhawk](https://windhawk.net/) mod that separates **pinned taskb
 - **Virtual desktop mapping & drag-to-move**: reading and grouping only use the documented `IVirtualDesktopManager` COM interface (`GetWindowDesktopId` / `IsWindowOnCurrentVirtualDesktop`) plus the read-only registry values `VirtualDesktopIDs` / `CurrentVirtualDesktop` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops`. **Drag-to-move across groups** (`dragToMoveDesktop`) lazily loads internal COM interfaces on demand (`ImmersiveShell` → `IApplicationViewCollection` + `IVirtualDesktopManagerInternal::MoveViewToDesktop` / `SwitchDesktop`, matching IID/slots by Windows build). Moving across groups is per app: if the app has windows on multiple virtual desktops, all of them move to the target desktop; if the focused window belongs to the moved app, focus follows to the target desktop. If a future Windows update breaks those interfaces, drag-to-move degrades gracefully with a log entry, without affecting core grouping or layout.
 - **Refresh timing**: desktop switches refresh immediately via `CTaskBand::CurrentVirtualDesktopChanged`; button state changes are driven by `TaskListButton::UpdateVisualStates`; cross-desktop window moves and desktop add/remove are covered by a once-per-second lightweight signature poll (cached desktop groups, re-checked with `IVirtualDesktopManager` every second and fully refreshed every 5 seconds).
 - **Animations & dragging**: inside the running zone (launching/closing unpinned apps, group changes, drag reordering) native taskbar reorder animations are preserved; cross-zone moves (pinned ↔ running, pinned shown ↔ hidden) reset `Translation` and snap only the moved button to its slot, avoiding icons flying across the taskbar or stale translations causing overlap. Dragging a running-zone button temporarily takes over only that button's animation: the icon follows the pointer 1:1, neighbours make room with native animations, and releasing snaps it into place and restores native animations; normal clicks still use the native click path.
+
+## Differences from similar mods
+
+- **Taskbar Split**: splits pinned and running apps into two zones with user-defined zone order and persistent drag reordering, but has no virtual-desktop awareness. Desktop Berths is built around per-virtual-desktop running groups (separators, optional empty desktop slots, centered layout, static pinned launchers and drag-to-move windows between desktops) while keeping Windows' native pinned order for `Win+1..9`; the two layout models do not combine into one set of options.
+- **Taskbar collapse to running apps**: only hides closed pinned icons; hiding pinned apps is one optional mode here, tied to the desktop grouping and proxy launchers.
+- **Taskbar Zones**: sorts apps into fixed zones without virtual-desktop grouping, centered layout, proxies or move-to-desktop.
 
 ## Compatibility
 

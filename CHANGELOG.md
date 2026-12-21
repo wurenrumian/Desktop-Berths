@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.7] - 2026-12-21
+
+### 安全与稳定性
+
+- `Wh_ModSettingsChanged` 不再在 Windhawk Engine 线程直接清理缓存，改由 UI 线程处理 `RefreshMessage` 时失效，消除与布局/状态 hook 并发访问 `unordered_map` 的数据竞争。
+- 持有强 WinRT/XAML/Composition 引用的全局改为 `[[clang::no_destroy]] std::optional<...>`，避免 Explorer 退出/注销时全局析构访问已拆解的 XAML/COM；强引用统一在 UI 线程 `ResetRuntimeState` 通过 `reset()` 显式释放，并去掉 `Wh_ModUninit` 中在 Engine 线程清理这些缓存的代码。
+- 修复指针 hook 在原始函数为空时反向调用空指针的问题；更新/取消类 hook 先判空再分流线程。
+- 卸载恢复消息改为最多 5 次重试（每次 2 秒），减少任务栏 UI 线程瞬时繁忙导致恢复失败后残留 overlay/抑制状态；窗口已销毁时跳过跨线程移除 subclass；代理按钮指针事件改为保存 `event_token` 并在 `Cleanup()` 中解绑。
+- `TaskbarXamlRoot` 的 vtable 槽扫描改用 `ReadProcessMemory` 安全读取；`GetTaskItemWindow`/group 项补空指针检查；`TaskListButtonElementFromSelf` 与 `UpdateVisualStates` hook 补空保护。
+- 移除 `EnsureVDM` 中会重复累积的 `CoInitializeEx` 回退并缓存失败结果；调用方均已运行在初始化过 COM 的任务栏线程。
+- 定时器 ID 改为模块内唯一地址派生，避免覆盖 Explorer 或其它插件的 `WM_TIMER`。
+- 新增 ARM64 `TaskbarHost::FrameHeight` 解码分支（参考 `taskbar-multirow`），README 支持架构更新为 x64 / ARM64。
+- 缓存补齐对象身份校验（`g_suppressed`、`g_proxyVisualCache`、`g_buttonInfoCache`），避免按钮地址复用命中旧条目；布局容器改为任务栏线程全局，避免 `thread_local` 卸载泄漏。
+- README（中/英/内嵌）补充与 Taskbar Split / Taskbar collapse to running apps / Taskbar Zones 的区别，以及 `dragToMoveDesktop` 关闭后同组重排仍生效、重启 Explorer 后重置的说明。
+
 ## [0.1.6] - 2026-12-21
 
 ### 修复与健壮性

@@ -15,7 +15,7 @@
 
 ## 前置条件
 
-- Windows 11 x64（不支持 Windows 10）。
+- Windows 11 x64 / ARM64（不支持 Windows 10）。
 - 主显示器任务栏位于底部、水平（支持**左对齐**和**居中**两种任务对齐方式；竖向、靠顶/非底部或未知自定义右对齐 Start 会自动保持原生布局，无副作用）；副屏任务栏保持原生。
 - **系统设置**：`设置 → 系统 → 多任务处理 → 桌面 → 在任务栏上，显示所有打开的窗口` 设为 **在所有桌面上**。
 
@@ -37,7 +37,7 @@
 | `groupSeparator` | `line` / `gap` | `line` | 不同虚拟桌面分组之间留间距并加柔和细分隔线，或仅留间距。 |
 | `separatorColor` | `auto` / `light` / `dark` | `auto` | 分隔线颜色：`auto` 跟随系统任务栏浅/深色切换，也可手动指定亮色或暗色细线。 |
 | `showEmptyDesktops` | `bool` | `false` | 是否呈现空桌面（无运行窗口的虚拟桌面）：开启后保留空位槽（含组间距及分隔线）；关闭则完全隐藏。 |
-| `dragToMoveDesktop` | `bool` | `true` | 拖拽运行区图标时图标跟随指针：在同一桌面组内松开可按指针位置重排（运行期记住顺序）；拖到其它桌面组的分隔区会高亮目标组，松开后将该应用的全部窗口移动到目标虚拟桌面（若焦点原本在该应用上，则自动切过去并保持聚焦）。 |
+| `dragToMoveDesktop` | `bool` | `true` | 拖拽运行区图标时图标跟随指针：在同一桌面组内松开可按指针位置重排（所有设置下都可用，顺序仅在本次 Explorer 运行期记住）；拖到其它桌面组的分隔区会高亮目标组，松开后将该应用的全部窗口移动到目标虚拟桌面（若焦点原本在该应用上，则自动切过去并保持聚焦）。关闭此项只停用跨桌面移窗，同组重排仍生效。 |
 
 ## 工作方式
 
@@ -47,6 +47,12 @@
 - **虚拟桌面映射与拖拽移窗**：读取与分组仅使用公开 COM 接口 `IVirtualDesktopManager`（`GetWindowDesktopId` / `IsWindowOnCurrentVirtualDesktop`）加只读注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops` 的 `VirtualDesktopIDs` / `CurrentVirtualDesktop`。**拖拽跨组移窗**（`dragToMoveDesktop`）按需懒加载内部 COM 接口（`ImmersiveShell` → `IApplicationViewCollection` + `IVirtualDesktopManagerInternal::MoveViewToDesktop` / `SwitchDesktop`，按 Windows build 匹配 IID/槽位）；跨组移窗按应用整体执行——若该应用的窗口分布在多个虚拟桌面，会被一并移到目标桌面；若原焦点就在被移动的应用上，会跟随切换到目标桌面并保持聚焦；若未来系统更新导致接口不可用，自动降级并记日志，不影响核心分组与布局。
 - **刷新时机**：桌面切换通过 `CTaskBand::CurrentVirtualDesktopChanged` 即时刷新；按钮状态变化由 `TaskListButton::UpdateVisualStates` 触发；跨桌面移窗与桌面增删由每秒一次的轻量签名轮询覆盖。
 - **动画与拖拽**：运行区内部（启动/关闭未固定应用、桌面分组变化、拖拽重排）保留系统原生重排动画；跨区（固定区 ↔ 运行区、固定区显示/隐藏）仅对跳区按钮重置 `Translation` 并直接落位，避免图标横跨任务栏飞移或残留旧平移量导致图标重叠。拖拽运行区按钮时仅临时接管被拖按钮的动画，图标 1:1 跟随指针、相邻按钮用原生动画让位，松开后直接落位并恢复原生动画；普通点击仍走原生点击路径。
+
+## 与相近 Mod 的区别
+
+- **Taskbar Split**：把固定应用和运行应用分成两个区域，支持用户自定义分区顺序并持久化拖拽重排，但不感知虚拟桌面。Desktop Berths 的核心是按虚拟桌面分组运行区（分隔线、空桌面槽位、居中布局、固定区静态代理、跨桌面拖拽移窗），并保持 Windows 原生固定顺序以对齐 `Win+1..9`；两者的布局模型不同，无法自然合并为同一组选项。
+- **Taskbar collapse to running apps**：只隐藏未运行的固定图标；本插件的 `hidden` 是桌面分组布局中的一个可选模式，并与静态代理和运行区组合配合使用。
+- **Taskbar Zones**：把应用排进固定分区，不提供虚拟桌面分组、居中布局、静态代理或跨桌面移窗。
 
 ## 兼容性
 
