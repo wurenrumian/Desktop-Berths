@@ -2,7 +2,7 @@
 // @id              desktop-berths
 // @name            Desktop Berths
 // @description     Keeps pinned apps static on the left and centers running apps in the middle grouped by virtual desktop (Windows 11).
-// @version         0.1.2
+// @version         0.1.4
 // @author          wurenrumian
 // @github          https://github.com/wurenrumian
 // @homepage        https://github.com/wurenrumian/Desktop-Berths
@@ -128,6 +128,7 @@ bridging, and indicator suppression techniques from:
 #include <winrt/Windows.UI.Xaml.Automation.Peers.h>
 #include <winrt/Windows.UI.Xaml.Automation.Provider.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
 #include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Input.h>
@@ -137,6 +138,7 @@ bridging, and indicator suppression techniques from:
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/base.h>
 
 #define WH_WINRT_WINUI2
@@ -144,6 +146,7 @@ bridging, and indicator suppression techniques from:
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cstring>
 #include <cwchar>
@@ -1283,26 +1286,64 @@ void RestoreAllSuppressed() {
 }
 
 // ---------------------------------------------------------------------------
-// Suppress native cross-zone slide animations on TaskListButton
+// Native reposition animations and cross-zone snapping
 // ---------------------------------------------------------------------------
+//
+// Normal layout changes (launching/closing an unpinned app, desktop grouping)
+// keep the TaskListButton's native XAML transitions and Composition implicit
+// animations intact so icons slide with the exact system motion. Only buttons
+// that jump between the pinned zone and the running zone (or off-screen when
+// pinned apps are hidden) have their animations held for one settle window and
+// are snapped to their final slot, avoiding a cross-taskbar fly.
+
+constexpr UINT_PTR kAnimRestoreTimerId = 0xDB01;
+constexpr UINT kAnimRestoreTimerIntervalMs = 100;
+constexpr ULONGLONG kAnimSettleMs = 750;
 
 struct SavedButtonAnim {
     winrt::weak_ref<FrameworkElement> element;
     wuc::ImplicitAnimationCollection implicit{nullptr};
     media::Animation::TransitionCollection transitions{nullptr};
     bool saved = false;
+    ULONGLONG restoreAt = 0;
 };
 
 std::unordered_map<void*, SavedButtonAnim> g_savedAnims;
 
-void SuppressSlideAnimation(FrameworkElement const& element) {
+void RestoreButtonAnim(SavedButtonAnim& entry) {
+    try {
+        if (auto element = entry.element.get()) {
+            auto visual =
+                Hosting::ElementCompositionPreview::GetElementVisual(element);
+            // Finish any pending composition animation before re-enabling the
+            // implicit animations so it cannot start from a stale translation.
+            visual.StopAnimation(L"Offset");
+            visual.Properties().StopAnimation(L"Translation");
+            if (entry.implicit) visual.ImplicitAnimations(entry.implicit);
+            if (entry.transitions) element.Transitions(entry.transitions);
+        }
+    } catch (...) {
+    }
+}
+
+void EnsureAnimRestoreTimer() {
+    HWND window = g_taskbarWindow;
+    if (window && g_taskbarSubclassed.load()) {
+        SetTimer(window, kAnimRestoreTimerId, kAnimRestoreTimerIntervalMs,
+                 nullptr);
+    }
+}
+
+void HoldNativeAnimation(FrameworkElement const& element) {
     if (!element) return;
     try {
         void* key = winrt::get_abi(element);
-        auto visual = Hosting::ElementCompositionPreview::GetElementVisual(element);
+        auto visual =
+            Hosting::ElementCompositionPreview::GetElementVisual(element);
 
         auto& entry = g_savedAnims[key];
         if (!entry.saved || entry.element.get() != element) {
+            entry = SavedButtonAnim{};
             entry.element = element;
             entry.implicit = visual.ImplicitAnimations();
             entry.transitions = element.Transitions();
@@ -1311,12 +1352,15 @@ void SuppressSlideAnimation(FrameworkElement const& element) {
             static std::atomic<bool> loggedOnce;
             if (!loggedOnce.exchange(true)) {
                 auto rt = element.RenderTransform();
-                Wh_Log(L"Desktop Berths: slide anim suppress (implicit=%d transitions=%d rt=%s)",
+                Wh_Log(L"Desktop Berths: snap anim hold (implicit=%d transitions=%d rt=%s)",
                        entry.implicit ? 1 : 0,
-                       entry.transitions ? static_cast<int>(entry.transitions.Size()) : -1,
+                       entry.transitions
+                           ? static_cast<int>(entry.transitions.Size())
+                           : -1,
                        rt ? winrt::get_class_name(rt).c_str() : L"none");
             }
         }
+        entry.restoreAt = GetTickCount64() + kAnimSettleMs;
 
         if (visual.ImplicitAnimations()) {
             visual.ImplicitAnimations(nullptr);
@@ -1325,24 +1369,43 @@ void SuppressSlideAnimation(FrameworkElement const& element) {
             if (tr.Size() > 0) element.Transitions(nullptr);
         }
         visual.StopAnimation(L"Offset");
-        visual.StopAnimation(L"Translation");
+        visual.Properties().StopAnimation(L"Translation");
+        // StopAnimation leaves the last animated base value behind. Explicitly
+        // clear Translation so a snapped button never keeps a frozen offset.
+        element.Translation(
+            winrt::Windows::Foundation::Numerics::float3{0, 0, 0});
     } catch (...) {
+    }
+    EnsureAnimRestoreTimer();
+}
+
+void RestoreSettledButtonAnims() {
+    ULONGLONG now = GetTickCount64();
+    for (auto it = g_savedAnims.begin(); it != g_savedAnims.end();) {
+        if (!it->second.element.get()) {
+            it = g_savedAnims.erase(it);
+        } else if (now >= it->second.restoreAt) {
+            RestoreButtonAnim(it->second);
+            it = g_savedAnims.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (g_savedAnims.empty()) {
+        if (HWND window = g_taskbarWindow) {
+            KillTimer(window, kAnimRestoreTimerId);
+        }
     }
 }
 
 void RestoreAllButtonAnims() {
     for (auto& [key, entry] : g_savedAnims) {
-        try {
-            if (auto element = entry.element.get()) {
-                auto visual =
-                    Hosting::ElementCompositionPreview::GetElementVisual(element);
-                if (entry.implicit) visual.ImplicitAnimations(entry.implicit);
-                if (entry.transitions) element.Transitions(entry.transitions);
-            }
-        } catch (...) {
-        }
+        RestoreButtonAnim(entry);
     }
     g_savedAnims.clear();
+    if (HWND window = g_taskbarWindow) {
+        KillTimer(window, kAnimRestoreTimerId);
+    }
 }
 
 void PruneDeadButtonAnims() {
@@ -1788,6 +1851,7 @@ void ActivateButtonWindowsOrInvoke(FrameworkElement const& realButton) {
 
 struct PinnedProxyItem {
     winrt::weak_ref<FrameworkElement> sourceButton;
+    std::wstring appId;
     double x = 0;
     double width = 0;
     double height = 0;
@@ -1803,12 +1867,304 @@ struct PinnedProxySlot {
     Controls::Border tile{nullptr};
     Controls::Image image{nullptr};
     winrt::weak_ref<FrameworkElement> sourceButton;
+    std::wstring appId;
     media::ImageSource iconRef{nullptr};
     std::wstring tooltip;
 };
 
+// Unified left-pinned-zone drag reorder state (covers both closed native
+// TaskListButtons and static proxy Borders for running pinned apps).
+struct PinnedZoneSlot {
+    std::wstring appId;
+    bool isProxy = false;
+    winrt::weak_ref<FrameworkElement> sourceButton;
+    double startX = 0.0;
+    double endX = 0.0;
+};
+
+std::vector<std::wstring> g_pinnedOrder;
+std::vector<PinnedZoneSlot> g_pinnedSlots;
+
+struct PinnedDragState {
+    bool active = false;
+    bool dragged = false;
+    bool isProxy = false;
+    bool ownsCapture = false;
+    bool zIndexChanged = false;
+    winrt::weak_ref<FrameworkElement> visual;
+    winrt::weak_ref<FrameworkElement> sourceButton;
+    winrt::weak_ref<FrameworkElement> content;
+    Input::Pointer pointer{nullptr};
+    unsigned int pointerId = 0;
+    std::wstring appId;
+    double originX = 0.0;
+    double startLayoutX = 0.0;
+    double startVisualX = 0.0;
+    double desiredX = 0.0;
+    double minX = 0.0;
+    double maxX = 0.0;
+    float originalSlotX = 0.0f;
+    int originalZIndex = 0;
+    int sourceIndex = -1;
+    int lastPreviewIndex = -1;
+    std::vector<PinnedZoneSlot> snapshotSlots;
+    std::vector<std::wstring> originalPinnedOrder;
+};
+
+PinnedDragState g_pinnedDrag;
+
+void RequestRefresh();
+void HoldNativeAnimation(FrameworkElement const& element);
+void ReleaseHeldElementAnimations(FrameworkElement const& element,
+                                  ULONGLONG delayMs);
+void CancelNativePressState(void* self, void* rawArgs);
+double CurrentLayoutContentX(FrameworkElement const& element,
+                             FrameworkElement const& content);
+void AbortActiveDrag();
+
+void ResetPinnedDragState() {
+    g_pinnedDrag = PinnedDragState{};
+}
+
+bool PinnedDragMatches(FrameworkElement const& visual,
+                       Input::PointerRoutedEventArgs const& args,
+                       bool expectProxy) {
+    if (!g_pinnedDrag.active || g_pinnedDrag.isProxy != expectProxy ||
+        !visual || !args) {
+        return false;
+    }
+    auto cur = g_pinnedDrag.visual.get();
+    if (!cur || cur != visual) return false;
+    return g_pinnedDrag.pointerId == args.Pointer().PointerId();
+}
+
+bool CanReorderPinnedDrag(PinnedDragState const& state) {
+    if (state.appId.empty() || state.snapshotSlots.size() < 2 ||
+        state.sourceIndex < 0 ||
+        state.sourceIndex >= static_cast<int>(state.snapshotSlots.size())) {
+        return false;
+    }
+    for (auto const& slot : state.snapshotSlots) {
+        if (slot.appId.empty()) return false;
+    }
+    return true;
+}
+
+int ComputePinnedTargetIndex(PinnedDragState const& state, double pointerX) {
+    if (state.snapshotSlots.empty()) return state.sourceIndex;
+    double rel = pointerX - state.snapshotSlots.front().startX;
+    int current = state.sourceIndex;
+    int target = current;
+    double x = 0.0;
+    for (int i = 0; i < static_cast<int>(state.snapshotSlots.size()); ++i) {
+        auto const& slot = state.snapshotSlots[i];
+        double w = std::max(1.0, slot.endX - slot.startX);
+        double midpoint = x + w / 2.0;
+        if (i < current && rel <= midpoint) return i;
+        if (i > current && rel >= midpoint) target = i;
+        x += w;
+    }
+    return target;
+}
+
+void ApplyPinnedPreviewOrder(PinnedDragState& state, int targetIndex) {
+    if (!CanReorderPinnedDrag(state)) return;
+    if (targetIndex == state.lastPreviewIndex) return;
+    std::vector<std::wstring> ids;
+    ids.reserve(state.snapshotSlots.size());
+    for (auto const& slot : state.snapshotSlots) ids.push_back(slot.appId);
+    std::wstring srcId = ids[state.sourceIndex];
+    ids.erase(ids.begin() + state.sourceIndex);
+    int insertAt = std::clamp(targetIndex, 0, static_cast<int>(ids.size()));
+    ids.insert(ids.begin() + insertAt, srcId);
+    g_pinnedOrder = std::move(ids);
+    state.lastPreviewIndex = targetIndex;
+    RequestRefresh();
+}
+
+void FinishPinnedDrag(bool canceled,
+                      void* self = nullptr,
+                      void* rawArgs = nullptr) {
+    if (!g_pinnedDrag.active) return;
+    PinnedDragState state = g_pinnedDrag;
+    ResetPinnedDragState();
+
+    if (canceled) {
+        g_pinnedOrder = state.originalPinnedOrder;
+    }
+    if (self && rawArgs && !state.isProxy) {
+        CancelNativePressState(self, rawArgs);
+    }
+    try {
+        if (auto visual = state.visual.get()) {
+            if (state.zIndexChanged) {
+                Controls::Canvas::SetZIndex(visual, state.originalZIndex);
+            }
+            if (state.ownsCapture && state.pointer) {
+                visual.ReleasePointerCapture(state.pointer);
+            }
+            if (state.dragged && !state.isProxy) {
+                visual.Translation(
+                    winrt::Windows::Foundation::Numerics::float3{0, 0, 0});
+                ReleaseHeldElementAnimations(visual, 30);
+            }
+        }
+    } catch (...) {
+    }
+    if (state.dragged) {
+        Wh_Log(L"Desktop Berths: pinned drag %s proxy=%d idx=%d->%d app=%s",
+               canceled ? L"cancel" : L"drop", state.isProxy ? 1 : 0,
+               state.sourceIndex, state.lastPreviewIndex, state.appId.c_str());
+        RequestRefresh();
+    }
+}
+
+void BeginPinnedDragging(Input::Pointer const& currentPointer,
+                         double pointerX) {
+    if (!g_pinnedDrag.active || g_pinnedDrag.dragged) return;
+    auto visual = g_pinnedDrag.visual.get();
+    if (!visual) {
+        ResetPinnedDragState();
+        return;
+    }
+    g_pinnedDrag.dragged = true;
+    if (!g_pinnedDrag.isProxy) {
+        HoldNativeAnimation(visual);
+        // Keep native animations held for the duration of the drag.
+    }
+    try {
+        g_pinnedDrag.originalZIndex = Controls::Canvas::GetZIndex(visual);
+        Controls::Canvas::SetZIndex(visual, 1000);
+        g_pinnedDrag.zIndexChanged = true;
+    } catch (...) {
+        g_pinnedDrag.zIndexChanged = false;
+    }
+    auto captureTarget = currentPointer ? currentPointer : g_pinnedDrag.pointer;
+    bool captured = false;
+    if (captureTarget) {
+        try {
+            captured = visual.CapturePointer(captureTarget);
+            if (captured) g_pinnedDrag.pointer = captureTarget;
+        } catch (...) {
+            captured = false;
+        }
+    }
+    g_pinnedDrag.ownsCapture = captured;
+    double desired = std::clamp(
+        g_pinnedDrag.startVisualX + (pointerX - g_pinnedDrag.originX),
+        g_pinnedDrag.minX, g_pinnedDrag.maxX);
+    g_pinnedDrag.desiredX = desired;
+    try {
+        visual.Translation(winrt::Windows::Foundation::Numerics::float3{
+            static_cast<float>(desired - g_pinnedDrag.startLayoutX), 0, 0});
+    } catch (...) {
+    }
+    Wh_Log(L"Desktop Berths: pinned drag begin proxy=%d idx=%d/%zu cap=%d "
+           L"app=%s",
+           g_pinnedDrag.isProxy ? 1 : 0, g_pinnedDrag.sourceIndex,
+           g_pinnedDrag.snapshotSlots.size(), captured ? 1 : 0,
+           g_pinnedDrag.appId.c_str());
+    if (CanReorderPinnedDrag(g_pinnedDrag)) {
+        int targetIndex = ComputePinnedTargetIndex(g_pinnedDrag, pointerX);
+        if (targetIndex != g_pinnedDrag.lastPreviewIndex) {
+            ApplyPinnedPreviewOrder(g_pinnedDrag, targetIndex);
+        }
+    }
+}
+
+void UpdatePinnedDragVisual(double pointerX) {
+    if (!g_pinnedDrag.active || !g_pinnedDrag.dragged) return;
+    auto visual = g_pinnedDrag.visual.get();
+    if (!visual) {
+        FinishPinnedDrag(true);
+        return;
+    }
+    double desired = std::clamp(
+        g_pinnedDrag.startVisualX + (pointerX - g_pinnedDrag.originX),
+        g_pinnedDrag.minX, g_pinnedDrag.maxX);
+    g_pinnedDrag.desiredX = desired;
+    try {
+        visual.Translation(winrt::Windows::Foundation::Numerics::float3{
+            static_cast<float>(desired - g_pinnedDrag.startLayoutX), 0, 0});
+    } catch (...) {
+    }
+    if (CanReorderPinnedDrag(g_pinnedDrag)) {
+        int targetIndex = ComputePinnedTargetIndex(g_pinnedDrag, pointerX);
+        if (targetIndex != g_pinnedDrag.lastPreviewIndex) {
+            ApplyPinnedPreviewOrder(g_pinnedDrag, targetIndex);
+        }
+    }
+}
+
+bool StartPinnedDragSession(FrameworkElement const& visual,
+                            FrameworkElement const& sourceButton,
+                            FrameworkElement const& content,
+                            bool isProxy,
+                            Input::PointerRoutedEventArgs const& args) {
+    if (!visual || !sourceButton || !content || !args ||
+        g_pinnedSlots.empty()) {
+        return false;
+    }
+    int foundIndex = -1;
+    for (int i = 0; i < static_cast<int>(g_pinnedSlots.size()); ++i) {
+        auto const& slot = g_pinnedSlots[i];
+        if (slot.isProxy == isProxy &&
+            slot.sourceButton.get() == sourceButton) {
+            foundIndex = i;
+            break;
+        }
+    }
+    if (foundIndex < 0) return false;
+
+    AbortActiveDrag();
+    FinishPinnedDrag(true);
+
+    auto const& slot = g_pinnedSlots[foundIndex];
+    auto pt = args.GetCurrentPoint(content);
+    auto& s = g_pinnedDrag;
+    s = PinnedDragState{};
+    s.active = true;
+    s.isProxy = isProxy;
+    s.visual = visual;
+    s.sourceButton = sourceButton;
+    s.content = content;
+    s.pointer = args.Pointer();
+    s.pointerId = args.Pointer().PointerId();
+    s.appId = slot.appId;
+    s.originX = pt.Position().X;
+    double width = std::max(1.0, slot.endX - slot.startX);
+    if (isProxy) {
+        s.startLayoutX = ElementX(visual, content);
+        s.startVisualX = s.startLayoutX;
+    } else {
+        s.startLayoutX = CurrentLayoutContentX(visual, content);
+        double baseTr = 0.0;
+        try {
+            baseTr = visual.Translation().x;
+        } catch (...) {
+        }
+        s.startVisualX = s.startLayoutX + baseTr;
+        try {
+            s.originalSlotX =
+                Controls::Primitives::LayoutInformation::GetLayoutSlot(visual)
+                    .X;
+        } catch (...) {
+            s.originalSlotX = static_cast<float>(slot.startX);
+        }
+    }
+    s.desiredX = s.startVisualX;
+    s.minX = g_pinnedSlots.front().startX;
+    s.maxX = std::max(s.minX, g_pinnedSlots.back().endX - width);
+    s.sourceIndex = foundIndex;
+    s.lastPreviewIndex = foundIndex;
+    s.snapshotSlots = g_pinnedSlots;
+    s.originalPinnedOrder = g_pinnedOrder;
+    return true;
+}
+
 struct PinnedProxyOverlay {
     FrameworkElement host{nullptr};
+    FrameworkElement rootContent{nullptr};
     Controls::Canvas canvas{nullptr};
     std::vector<PinnedProxySlot> pool;
 
@@ -1838,6 +2194,7 @@ struct PinnedProxyOverlay {
         }
         canvas = nullptr;
         host = nullptr;
+        rootContent = nullptr;
         pool.clear();
     }
 
@@ -1896,6 +2253,7 @@ struct PinnedProxyOverlay {
             return;
         }
         if (!Ensure(content)) return;
+        rootContent = content;
         try {
             while (pool.size() < items.size()) {
                 size_t index = pool.size();
@@ -1924,16 +2282,63 @@ struct PinnedProxyOverlay {
                 border.Child(innerGrid);
 
                 border.PointerPressed(
-                    [](winrt::Windows::Foundation::IInspectable const&,
-                       Input::PointerRoutedEventArgs const& args) {
+                    [this, index](
+                        winrt::Windows::Foundation::IInspectable const&,
+                        Input::PointerRoutedEventArgs const& args) {
                         if (g_unloading) return;
                         try {
                             auto pt = args.GetCurrentPoint(nullptr);
-                            if (pt.Properties().IsLeftButtonPressed()) {
-                                args.Handled(true);
+                            if (!pt.Properties().IsLeftButtonPressed()) return;
+                            args.Handled(true);
+                            if (index < pool.size() && rootContent) {
+                                auto realBtn = pool[index].sourceButton.get();
+                                if (realBtn) {
+                                    StartPinnedDragSession(
+                                        pool[index].host, realBtn, rootContent,
+                                        true, args);
+                                }
                             }
                         } catch (...) {
                             args.Handled(true);
+                        }
+                    });
+
+                border.PointerMoved(
+                    [this, index](
+                        winrt::Windows::Foundation::IInspectable const&,
+                        Input::PointerRoutedEventArgs const& args) {
+                        if (g_unloading || index >= pool.size()) return;
+                        try {
+                            if (!PinnedDragMatches(pool[index].host, args,
+                                                   true)) {
+                                return;
+                            }
+                            args.Handled(true);
+                            auto contentEl = g_pinnedDrag.content.get();
+                            if (!contentEl ||
+                                !args.GetCurrentPoint(pool[index].host)
+                                     .Properties()
+                                     .IsLeftButtonPressed() ||
+                                (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) {
+                                FinishPinnedDrag(true);
+                                return;
+                            }
+                            double x = args.GetCurrentPoint(contentEl)
+                                           .Position()
+                                           .X;
+                            if (!g_pinnedDrag.dragged &&
+                                std::abs(x - g_pinnedDrag.originX) < 5.0) {
+                                return;
+                            }
+                            if (!g_pinnedDrag.dragged) {
+                                BeginPinnedDragging(args.Pointer(), x);
+                            } else {
+                                UpdatePinnedDragVisual(x);
+                            }
+                        } catch (...) {
+                            if (g_pinnedDrag.active && g_pinnedDrag.isProxy) {
+                                FinishPinnedDrag(true);
+                            }
                         }
                     });
 
@@ -1952,89 +2357,160 @@ struct PinnedProxyOverlay {
                             }
                         } catch (...) {
                         }
+                        if (PinnedDragMatches(pool[index].host, args, true)) {
+                            if (g_pinnedDrag.dragged) {
+                                args.Handled(true);
+                                bool canceled =
+                                    g_unloading ||
+                                    (GetAsyncKeyState(VK_ESCAPE) & 0x8000);
+                                FinishPinnedDrag(canceled);
+                                return;
+                            }
+                            ResetPinnedDragState();
+                        }
                         if (auto realButton = pool[index].sourceButton.get()) {
                             args.Handled(true);
                             ActivateButtonWindowsOrInvoke(realButton);
                         }
                     });
 
+                border.PointerCaptureLost(
+                    [this, index](
+                        winrt::Windows::Foundation::IInspectable const&,
+                        Input::PointerRoutedEventArgs const& args) {
+                        if (index >= pool.size()) return;
+                        if (PinnedDragMatches(pool[index].host, args, true)) {
+                            FinishPinnedDrag(true);
+                        }
+                    });
+
+                border.PointerCanceled(
+                    [this, index](
+                        winrt::Windows::Foundation::IInspectable const&,
+                        Input::PointerRoutedEventArgs const& args) {
+                        if (index >= pool.size()) return;
+                        if (PinnedDragMatches(pool[index].host, args, true)) {
+                            FinishPinnedDrag(true);
+                        }
+                    });
+
                 canvas.Children().Append(border);
                 pool.push_back(
-                    PinnedProxySlot{border, tile, image, {}, nullptr, {}});
+                    PinnedProxySlot{border, tile, image, {}, {}, nullptr, {}});
+            }
+
+            // Keep each appId bound to the same pool Border across reorders so
+            // an actively dragged proxy never swaps out from under capture.
+            std::vector<int> itemToSlot(items.size(), -1);
+            std::vector<bool> slotUsed(pool.size(), false);
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (items[i].appId.empty()) continue;
+                for (size_t j = 0; j < pool.size(); ++j) {
+                    if (!slotUsed[j] && pool[j].appId == items[i].appId) {
+                        itemToSlot[i] = static_cast<int>(j);
+                        slotUsed[j] = true;
+                        break;
+                    }
+                }
+            }
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (itemToSlot[i] >= 0) continue;
+                for (size_t j = 0; j < pool.size(); ++j) {
+                    if (!slotUsed[j]) {
+                        itemToSlot[i] = static_cast<int>(j);
+                        slotUsed[j] = true;
+                        break;
+                    }
+                }
             }
 
             double offsetX = (host == content) ? 0.0 : ElementX(host, content);
             double hostHeight = host.ActualHeight() > 0 ? host.ActualHeight()
                                                         : content.ActualHeight();
-            for (size_t i = 0; i < pool.size(); ++i) {
-                auto& slot = pool[i];
-                if (i < items.size()) {
-                    const auto& item = items[i];
-                    slot.sourceButton = item.sourceButton;
-                    double h = item.height > 0 ? item.height : hostHeight;
-                    double top = std::max(0.0, (hostHeight - h) / 2.0);
-                    if (slot.host.Width() != item.width) {
-                        slot.host.Width(item.width);
-                    }
-                    if (slot.host.Height() != h) {
-                        slot.host.Height(h);
-                    }
-                    Controls::Canvas::SetLeft(slot.host, item.x - offsetX);
-                    Controls::Canvas::SetTop(slot.host, top);
-                    if (item.tile.hasTile) {
-                        slot.tile.Background(item.tile.background);
-                        slot.tile.CornerRadius(item.tile.cornerRadius);
-                        if (item.tile.borderBrush) {
-                            slot.tile.BorderBrush(item.tile.borderBrush);
-                            slot.tile.BorderThickness(item.tile.borderThickness);
-                        } else {
-                            slot.tile.BorderBrush(nullptr);
-                            slot.tile.BorderThickness(Thickness{0, 0, 0, 0});
-                        }
-                        double tw = std::min(item.tile.width, item.width);
-                        double th = std::min(item.tile.height, h);
-                        double ox = std::clamp(item.tile.offsetX, 0.0,
-                                               std::max(0.0, item.width - tw));
-                        double oy = std::clamp(item.tile.offsetY, 0.0,
-                                               std::max(0.0, h - th));
-                        slot.tile.Width(tw);
-                        slot.tile.Height(th);
-                        slot.tile.Margin(Thickness{ox, oy, 0, 0});
-                        slot.tile.Visibility(Visibility::Visible);
-                    } else {
-                        slot.tile.Visibility(Visibility::Collapsed);
-                    }
-                    if (slot.image.Width() != item.iconWidth) {
-                        slot.image.Width(item.iconWidth);
-                    }
-                    if (slot.image.Height() != item.iconHeight) {
-                        slot.image.Height(item.iconHeight);
-                    }
-                    void* curAbi = slot.iconRef
-                                       ? winrt::get_abi(slot.iconRef)
-                                       : nullptr;
-                    void* nextAbi = item.iconSource
-                                        ? winrt::get_abi(item.iconSource)
-                                        : nullptr;
-                    if (curAbi != nextAbi) {
-                        slot.iconRef = item.iconSource;
-                        slot.image.Source(item.iconSource);
-                    }
-                    if (slot.tooltip != item.tooltip) {
-                        slot.tooltip = item.tooltip;
-                        if (item.tooltip.empty()) {
-                            Controls::ToolTipService::SetToolTip(slot.host,
-                                                                 nullptr);
-                        } else {
-                            Controls::ToolTipService::SetToolTip(
-                                slot.host, winrt::box_value(item.tooltip));
-                        }
-                    }
-                    slot.host.Visibility(Visibility::Visible);
-                } else {
-                    slot.sourceButton = {};
-                    slot.host.Visibility(Visibility::Collapsed);
+            auto draggedProxy = (g_pinnedDrag.active && g_pinnedDrag.dragged &&
+                                 g_pinnedDrag.isProxy)
+                                    ? g_pinnedDrag.visual.get()
+                                    : nullptr;
+            for (size_t i = 0; i < items.size(); ++i) {
+                int slotIdx = itemToSlot[i];
+                if (slotIdx < 0) continue;
+                auto& slot = pool[slotIdx];
+                const auto& item = items[i];
+                bool isDragged = draggedProxy && draggedProxy == slot.host;
+                slot.sourceButton = item.sourceButton;
+                slot.appId = item.appId;
+                double h = item.height > 0 ? item.height : hostHeight;
+                double top = std::max(0.0, (hostHeight - h) / 2.0);
+                if (slot.host.Width() != item.width) {
+                    slot.host.Width(item.width);
                 }
+                if (slot.host.Height() != h) {
+                    slot.host.Height(h);
+                }
+                if (!isDragged) {
+                    Controls::Canvas::SetLeft(slot.host, item.x - offsetX);
+                    slot.host.Translation(
+                        winrt::Windows::Foundation::Numerics::float3{0, 0, 0});
+                }
+                Controls::Canvas::SetTop(slot.host, top);
+                if (item.tile.hasTile) {
+                    slot.tile.Background(item.tile.background);
+                    slot.tile.CornerRadius(item.tile.cornerRadius);
+                    if (item.tile.borderBrush) {
+                        slot.tile.BorderBrush(item.tile.borderBrush);
+                        slot.tile.BorderThickness(item.tile.borderThickness);
+                    } else {
+                        slot.tile.BorderBrush(nullptr);
+                        slot.tile.BorderThickness(Thickness{0, 0, 0, 0});
+                    }
+                    double tw = std::min(item.tile.width, item.width);
+                    double th = std::min(item.tile.height, h);
+                    double ox = std::clamp(item.tile.offsetX, 0.0,
+                                           std::max(0.0, item.width - tw));
+                    double oy = std::clamp(item.tile.offsetY, 0.0,
+                                           std::max(0.0, h - th));
+                    slot.tile.Width(tw);
+                    slot.tile.Height(th);
+                    slot.tile.Margin(Thickness{ox, oy, 0, 0});
+                    slot.tile.Visibility(Visibility::Visible);
+                } else {
+                    slot.tile.Visibility(Visibility::Collapsed);
+                }
+                if (slot.image.Width() != item.iconWidth) {
+                    slot.image.Width(item.iconWidth);
+                }
+                if (slot.image.Height() != item.iconHeight) {
+                    slot.image.Height(item.iconHeight);
+                }
+                void* curAbi = slot.iconRef
+                                   ? winrt::get_abi(slot.iconRef)
+                                   : nullptr;
+                void* nextAbi = item.iconSource
+                                    ? winrt::get_abi(item.iconSource)
+                                    : nullptr;
+                if (curAbi != nextAbi) {
+                    slot.iconRef = item.iconSource;
+                    slot.image.Source(item.iconSource);
+                }
+                if (slot.tooltip != item.tooltip) {
+                    slot.tooltip = item.tooltip;
+                    if (item.tooltip.empty()) {
+                        Controls::ToolTipService::SetToolTip(slot.host,
+                                                             nullptr);
+                    } else {
+                        Controls::ToolTipService::SetToolTip(
+                            slot.host, winrt::box_value(item.tooltip));
+                    }
+                }
+                slot.host.Visibility(Visibility::Visible);
+            }
+            for (size_t j = 0; j < pool.size(); ++j) {
+                if (slotUsed[j]) continue;
+                pool[j].sourceButton = {};
+                pool[j].appId.clear();
+                pool[j].host.Translation(
+                    winrt::Windows::Foundation::Numerics::float3{0, 0, 0});
+                pool[j].host.Visibility(Visibility::Collapsed);
             }
         } catch (winrt::hresult_error const& e) {
             Wh_Log(L"Desktop Berths: proxy Update hresult=0x%08X %s",
@@ -2048,6 +2524,9 @@ struct PinnedProxyOverlay {
         for (auto& slot : pool) {
             try {
                 slot.sourceButton = {};
+                slot.appId.clear();
+                slot.host.Translation(
+                    winrt::Windows::Foundation::Numerics::float3{0, 0, 0});
                 slot.host.Visibility(Visibility::Collapsed);
             } catch (...) {
             }
@@ -2072,6 +2551,7 @@ struct RunningButtonSlot {
     int desktopGroup = -1;
     double startX = 0.0;
     double endX = 0.0;
+    std::wstring appId;
 };
 
 std::vector<DesktopGroupZone> g_desktopZones;
@@ -2219,30 +2699,837 @@ int HitTestDesktopZone(double x, DesktopGroupZone* outZone = nullptr) {
 void InvalidateCache();
 void RequestRefresh();
 
-struct DragSession {
-    bool pressed = false;
-    bool active = false;
+std::wstring ButtonAppId(FrameworkElement const& element) {
+    try {
+        auto id = Automation::AutomationProperties::GetAutomationId(element);
+        std::wstring value(id.c_str(), id.size());
+        constexpr wchar_t prefix[] = L"Appid: ";
+        if (value.rfind(prefix, 0) != 0 || value.size() <= 7 ||
+            value.size() > 1031) {
+            return {};
+        }
+        return value.substr(7);
+    } catch (...) {
+        return {};
+    }
+}
+
+// Per-desktop in-memory running order learned from drag-reordering in the
+// running zone. Unknown/new apps keep their native order after known ones.
+std::unordered_map<int, std::vector<std::wstring>> g_groupOrder;
+
+struct DragSlotInfo {
+    winrt::weak_ref<FrameworkElement> element;
+    std::wstring appId;
     double startX = 0.0;
-    double lastX = 0.0;
+    double endX = 0.0;
+};
+
+struct DragGesture {
+    bool active = false;
+    bool dragged = false;
+    bool ownsPointerCapture = false;
+    bool zIndexChanged = false;
+    winrt::weak_ref<FrameworkElement> source;
+    winrt::weak_ref<FrameworkElement> content;
+    Input::Pointer pointer{nullptr};
+    unsigned int pointerId = 0;
+    double originX = 0.0;       // pointer X at press (content DIPs)
+    double startLayoutX = 0.0;  // layout left of source (content DIPs)
+    double startVisualX = 0.0;  // visual left at drag start (content DIPs)
+    double desiredX = 0.0;      // current visual left target
+    double lastVisualX = 0.0;
+    double minX = 0.0;
+    double maxX = 0.0;
+    double width = 0.0;
+    float originalSlotX = 0.0f;
+    int originalZIndex = 0;
     int sourceGroup = -1;
     int targetGroup = -1;
+    int sourceIndex = -1;
+    int lastPreviewIndex = -1;
+    std::wstring appId;
     HWND prevForeground = nullptr;
-    winrt::weak_ref<FrameworkElement> button;
-    winrt::weak_ref<FrameworkElement> content;
-
-    void Reset() {
-        pressed = false;
-        active = false;
-        startX = 0.0;
-        lastX = 0.0;
-        sourceGroup = -1;
-        targetGroup = -1;
-        prevForeground = nullptr;
-        button = {};
-        content = {};
-        g_dragHighlight.Hide();
-    }
+    std::vector<DragSlotInfo> groupSlots;
+    std::unordered_map<int, std::vector<std::wstring>> originalGroupOrders;
 };
+
+DragGesture g_dragGesture;
+bool g_cancelingNativePress = false;
+
+struct DragSettle {
+    bool active = false;
+    winrt::weak_ref<FrameworkElement> element;
+    double visualX = 0.0;
+    int targetGroup = -1;
+    ULONGLONG expireAt = 0;
+};
+
+DragSettle g_dragSettle;
+
+struct TaskbarDragController {
+    winrt::weak_ref<FrameworkElement> content;
+    void Attach(FrameworkElement const& c) { content = c; }
+    void Detach();
+};
+
+TaskbarDragController g_dragController;
+
+void CancelActiveDrag(void* self = nullptr, void* rawArgs = nullptr);
+
+void ResetDragGestureState() {
+    g_dragGesture = DragGesture{};
+    g_dragHighlight.Hide();
+}
+
+bool DragGestureMatches(FrameworkElement const& source,
+                        Input::PointerRoutedEventArgs const& args) {
+    if (!g_dragGesture.active || !source || !args) return false;
+    auto src = g_dragGesture.source.get();
+    if (!src || src != source) return false;
+    return g_dragGesture.pointerId == args.Pointer().PointerId();
+}
+
+void RestoreOriginalGroupOrders(DragGesture const& gesture) {
+    g_groupOrder = gesture.originalGroupOrders;
+}
+
+bool CanReorderGesture(DragGesture const& gesture) {
+    if (gesture.appId.empty() || gesture.groupSlots.size() < 2 ||
+        gesture.sourceIndex < 0 ||
+        gesture.sourceIndex >= static_cast<int>(gesture.groupSlots.size())) {
+        return false;
+    }
+    for (auto const& slot : gesture.groupSlots) {
+        if (slot.appId.empty()) return false;
+    }
+    return true;
+}
+
+int ComputeDragTargetIndex(DragGesture const& gesture, double pointerX) {
+    if (gesture.groupSlots.empty()) return gesture.sourceIndex;
+    double rel = pointerX - gesture.groupSlots.front().startX;
+    int current = gesture.sourceIndex;
+    int target = current;
+    double x = 0.0;
+    for (int i = 0; i < static_cast<int>(gesture.groupSlots.size()); ++i) {
+        auto const& slot = gesture.groupSlots[i];
+        double w = std::max(1.0, slot.endX - slot.startX);
+        double midpoint = x + w / 2.0;
+        if (i < current && rel <= midpoint) return i;
+        if (i > current && rel >= midpoint) target = i;
+        x += w;
+    }
+    return target;
+}
+
+void ApplyDragPreviewOrder(DragGesture& gesture, int targetIndex) {
+    if (!CanReorderGesture(gesture)) return;
+    if (targetIndex == gesture.lastPreviewIndex) return;
+    std::vector<std::wstring> ids;
+    ids.reserve(gesture.groupSlots.size());
+    for (auto const& slot : gesture.groupSlots) ids.push_back(slot.appId);
+    std::wstring sourceId = ids[gesture.sourceIndex];
+    ids.erase(ids.begin() + gesture.sourceIndex);
+    int insertAt = std::clamp(targetIndex, 0, static_cast<int>(ids.size()));
+    ids.insert(ids.begin() + insertAt, sourceId);
+    g_groupOrder[gesture.sourceGroup] = std::move(ids);
+    gesture.lastPreviewIndex = targetIndex;
+    RequestRefresh();
+}
+
+double CurrentLayoutContentX(FrameworkElement const& element,
+                             FrameworkElement const& content) {
+    try {
+        auto visual =
+            Hosting::ElementCompositionPreview::GetElementVisual(element);
+        auto offset = visual.Offset();
+        auto repeater = GetTaskbarRepeater();
+        double repeaterX = (repeater && content) ? ElementX(repeater, content)
+                                                 : 0.0;
+        return repeaterX + static_cast<double>(offset.x);
+    } catch (...) {
+        return 0.0;
+    }
+}
+
+void RestoreDraggedNativeState(DragGesture const& gesture) {
+    try {
+        if (auto source = gesture.source.get()) {
+            if (gesture.zIndexChanged) {
+                Controls::Canvas::SetZIndex(source, gesture.originalZIndex);
+            }
+            if (gesture.ownsPointerCapture && gesture.pointer) {
+                source.ReleasePointerCapture(gesture.pointer);
+            }
+        }
+    } catch (...) {
+    }
+}
+
+void ReleaseHeldElementAnimations(FrameworkElement const& element,
+                                  ULONGLONG delayMs) {
+    if (!element) return;
+    auto it = g_savedAnims.find(winrt::get_abi(element));
+    if (it != g_savedAnims.end()) {
+        it->second.restoreAt = GetTickCount64() + delayMs;
+    }
+    EnsureAnimRestoreTimer();
+}
+
+void CancelDragSettleNow() {
+    if (!g_dragSettle.active) return;
+    auto element = g_dragSettle.element.get();
+    g_dragSettle = DragSettle{};
+    if (element) {
+        try {
+            element.Translation(
+                winrt::Windows::Foundation::Numerics::float3{0, 0, 0});
+        } catch (...) {
+        }
+        ReleaseHeldElementAnimations(element, 30);
+    }
+}
+
+void StartDragSettle(DragGesture const& gesture,
+                    double visualX,
+                    int targetGroup,
+                    ULONGLONG timeoutMs) {
+    CancelDragSettleNow();
+    g_dragSettle = DragSettle{};
+    g_dragSettle.active = true;
+    g_dragSettle.element = gesture.source;
+    g_dragSettle.visualX = visualX;
+    g_dragSettle.targetGroup = targetGroup;
+    g_dragSettle.expireAt = GetTickCount64() + timeoutMs;
+    if (auto source = gesture.source.get()) {
+        auto it = g_savedAnims.find(winrt::get_abi(source));
+        if (it != g_savedAnims.end()) {
+            // Keep native transitions/implicit animations held until the
+            // settle animation has finished.
+            it->second.restoreAt = ~0ULL;
+        }
+    }
+}
+
+// Called after every ArrangeOverride once the layout plan has been applied.
+void UpdateDragSettleAfterLayout() {
+    if (!g_dragSettle.active) return;
+    auto element = g_dragSettle.element.get();
+    if (!element) {
+        g_dragSettle = DragSettle{};
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    int currentGroup = -1;
+    bool found = false;
+    for (auto const& slot : g_runningSlots) {
+        if (slot.button.get() == element) {
+            currentGroup = slot.desktopGroup;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        g_dragSettle = DragSettle{};
+        try {
+            element.Translation(
+                winrt::Windows::Foundation::Numerics::float3{0, 0, 0});
+        } catch (...) {
+        }
+        ReleaseHeldElementAnimations(element, 30);
+        return;
+    }
+    bool atTarget = g_dragSettle.targetGroup < 0 ||
+                    currentGroup == g_dragSettle.targetGroup;
+    bool timedOut = now >= g_dragSettle.expireAt;
+    auto content = g_dragController.content.get();
+    if (!content) {
+        CancelDragSettleNow();
+        return;
+    }
+    if (!atTarget && !timedOut) {
+        double layoutX = CurrentLayoutContentX(element, content);
+        try {
+            auto visual =
+                Hosting::ElementCompositionPreview::GetElementVisual(element);
+            visual.Properties().StopAnimation(L"Translation");
+            element.Translation(winrt::Windows::Foundation::Numerics::float3{
+                static_cast<float>(g_dragSettle.visualX - layoutX), 0, 0});
+        } catch (...) {
+        }
+        return;
+    }
+
+    double dropVisualX = g_dragSettle.visualX;
+    g_dragSettle = DragSettle{};
+    try {
+        auto visual =
+            Hosting::ElementCompositionPreview::GetElementVisual(element);
+        visual.Properties().StopAnimation(L"Translation");
+        visual.StopAnimation(L"Offset");
+        double layoutX = CurrentLayoutContentX(element, content);
+        double delta = dropVisualX - layoutX;
+        element.Translation(
+            winrt::Windows::Foundation::Numerics::float3{0, 0, 0});
+        if (std::abs(delta) > 0.75) {
+            auto compositor = visual.Compositor();
+            auto anim = compositor.CreateVector3KeyFrameAnimation();
+            anim.Duration(std::chrono::milliseconds(200));
+            auto easing = compositor.CreateCubicBezierEasingFunction(
+                winrt::Windows::Foundation::Numerics::float2{0.1f, 0.9f},
+                winrt::Windows::Foundation::Numerics::float2{0.2f, 1.0f});
+            anim.InsertKeyFrame(
+                0.0f, winrt::Windows::Foundation::Numerics::float3{
+                          static_cast<float>(delta), 0, 0});
+            anim.InsertKeyFrame(
+                1.0f, winrt::Windows::Foundation::Numerics::float3{0, 0, 0},
+                easing);
+            visual.Properties().StartAnimation(L"Translation", anim);
+            auto it = g_savedAnims.find(winrt::get_abi(element));
+            if (it != g_savedAnims.end()) {
+                it->second.restoreAt = now + 280;
+            }
+        } else {
+        auto it = g_savedAnims.find(winrt::get_abi(element));
+        if (it != g_savedAnims.end()) {
+            it->second.restoreAt = now + 30;
+        }
+    }
+    } catch (...) {
+        auto it = g_savedAnims.find(winrt::get_abi(element));
+        if (it != g_savedAnims.end()) {
+            it->second.restoreAt = GetTickCount64() + 30;
+        }
+    }
+}
+
+template <typename T>
+T GestureInterface(void* value) {
+    T result{nullptr};
+    if (value) {
+        reinterpret_cast<::IUnknown*>(value)->QueryInterface(
+            winrt::guid_of<T>(), winrt::put_abi(result));
+    }
+    return result;
+}
+
+bool IsGestureThread() {
+    HWND window = g_taskbarWindow;
+    return window &&
+           GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId();
+}
+
+using PointerHandler_t = HRESULT(WINAPI*)(void*, void*);
+PointerHandler_t PointerPressed_Original = nullptr;
+PointerHandler_t PointerMoved_Original = nullptr;
+PointerHandler_t PointerReleased_Original = nullptr;
+PointerHandler_t PointerCaptureLost_Original = nullptr;
+PointerHandler_t PointerCanceled_Original = nullptr;
+
+void CancelNativePressState(void* self, void* rawArgs) {
+    if (!PointerCanceled_Original || !self || !rawArgs) return;
+    struct NativeCancelGuard {
+        NativeCancelGuard() { g_cancelingNativePress = true; }
+        ~NativeCancelGuard() { g_cancelingNativePress = false; }
+    } guard;
+    try {
+        PointerCanceled_Original(self, rawArgs);
+    } catch (...) {
+    }
+}
+
+void UpdateDragVisual(double pointerX) {
+    if (!g_dragGesture.active || !g_dragGesture.dragged) return;
+    auto source = g_dragGesture.source.get();
+    auto content = g_dragGesture.content.get();
+    if (!source || !content) return;
+    double desired = std::clamp(
+        g_dragGesture.startVisualX + (pointerX - g_dragGesture.originX),
+        g_dragGesture.minX, g_dragGesture.maxX);
+    g_dragGesture.desiredX = desired;
+    g_dragGesture.lastVisualX = desired;
+    try {
+        source.Translation(
+            winrt::Windows::Foundation::Numerics::float3{
+                static_cast<float>(desired - g_dragGesture.startLayoutX), 0,
+                0});
+    } catch (winrt::hresult_error const& e) {
+        Wh_Log(L"Desktop Berths: drag Translation hresult=0x%08X",
+               static_cast<unsigned>(e.code()));
+    } catch (...) {
+    }
+
+    DesktopGroupZone zone;
+    int dst = HitTestDesktopZone(pointerX, &zone);
+    g_dragGesture.targetGroup = dst;
+    if (dst >= 0 && dst == g_dragGesture.sourceGroup) {
+        g_dragHighlight.Hide();
+        if (CanReorderGesture(g_dragGesture)) {
+            int targetIndex =
+                ComputeDragTargetIndex(g_dragGesture, pointerX);
+            if (targetIndex != g_dragGesture.lastPreviewIndex) {
+                ApplyDragPreviewOrder(g_dragGesture, targetIndex);
+            }
+        }
+    } else {
+        if (g_dragGesture.lastPreviewIndex != g_dragGesture.sourceIndex) {
+            RestoreOriginalGroupOrders(g_dragGesture);
+            g_dragGesture.lastPreviewIndex = g_dragGesture.sourceIndex;
+            RequestRefresh();
+        }
+        if (dst >= 0 && dst != g_dragGesture.sourceGroup &&
+            dst != kTailGroupKey && g_settings.dragToMoveDesktop.load()) {
+            g_dragHighlight.ShowZone(content, zone);
+        } else {
+            g_dragHighlight.Hide();
+        }
+    }
+}
+
+void BeginDraggingGesture(Input::Pointer const& currentPointer,
+                          double pointerX) {
+    if (!g_dragGesture.active || g_dragGesture.dragged) return;
+    auto source = g_dragGesture.source.get();
+    if (!source) {
+        ResetDragGestureState();
+        return;
+    }
+    g_dragGesture.dragged = true;
+    // Hold this one button's native transitions/implicit animations so the
+    // manual Translation follows the pointer 1:1; neighbours keep animating.
+    HoldNativeAnimation(source);
+    auto saved = g_savedAnims.find(winrt::get_abi(source));
+    if (saved != g_savedAnims.end()) saved->second.restoreAt = ~0ULL;
+
+    try {
+        g_dragGesture.originalZIndex = Controls::Canvas::GetZIndex(source);
+        Controls::Canvas::SetZIndex(source, 1000);
+        g_dragGesture.zIndexChanged = true;
+    } catch (...) {
+        g_dragGesture.zIndexChanged = false;
+    }
+
+    // Do NOT call PointerCanceled_Original here: TaskListButton::OnPointerCanceled
+    // calls ReleasePointerCapture and can cause CapturePointer to fail, freezing
+    // the icon in place. Instead keep the button's active capture while
+    // PointerMoved_Hook/PointerReleased_Hook swallow native handling, and only
+    // cancel the native pressed/gesture state when the drag ends.
+    auto captureTarget = currentPointer ? currentPointer : g_dragGesture.pointer;
+    bool captured = false;
+    if (captureTarget) {
+        try {
+            captured = source.CapturePointer(captureTarget);
+            if (captured) g_dragGesture.pointer = captureTarget;
+        } catch (...) {
+            captured = false;
+        }
+    }
+    g_dragGesture.ownsPointerCapture = captured;
+    Wh_Log(L"Desktop Berths: drag begin grp=D%d idx=%d cap=%d start=%.1f "
+           L"min=%.1f max=%.1f origSlot=%.1f",
+           g_dragGesture.sourceGroup, g_dragGesture.sourceIndex,
+           captured ? 1 : 0, g_dragGesture.startVisualX,
+           g_dragGesture.minX, g_dragGesture.maxX,
+           g_dragGesture.originalSlotX);
+    UpdateDragVisual(pointerX);
+}
+
+void CancelActiveDrag(void* self, void* rawArgs) {
+    if (!g_dragGesture.active) {
+        g_dragHighlight.Hide();
+        return;
+    }
+    if (!g_dragGesture.dragged) {
+        ResetDragGestureState();
+        return;
+    }
+    DragGesture gesture = g_dragGesture;
+    ResetDragGestureState();
+    RestoreOriginalGroupOrders(gesture);
+    StartDragSettle(gesture, gesture.lastVisualX, gesture.sourceGroup, 600);
+    if (self && rawArgs) {
+        CancelNativePressState(self, rawArgs);
+    }
+    RestoreDraggedNativeState(gesture);
+    Wh_Log(L"Desktop Berths: drag cancel grp=D%d lastX=%.1f",
+           gesture.sourceGroup, gesture.lastVisualX);
+    RequestRefresh();
+}
+
+void AbortActiveDrag() {
+    if (g_dragGesture.active) {
+        DragGesture gesture = g_dragGesture;
+        ResetDragGestureState();
+        RestoreOriginalGroupOrders(gesture);
+        RestoreDraggedNativeState(gesture);
+        if (auto source = gesture.source.get()) {
+            try {
+                source.Translation(
+                    winrt::Windows::Foundation::Numerics::float3{0, 0, 0});
+            } catch (...) {
+            }
+            ReleaseHeldElementAnimations(source, 30);
+        }
+    }
+    CancelDragSettleNow();
+    g_dragHighlight.Hide();
+}
+
+HWND FindFocusedWindowInList(const std::vector<HWND>& windows,
+                             HWND prevForeground,
+                             HWND currentForeground);
+
+bool MoveGestureWindowToDesktop(DragGesture const& gesture, int dst) {
+    auto button = gesture.source.get();
+    if (!button || dst < 0 || dst == gesture.sourceGroup ||
+        dst == kTailGroupKey) {
+        return false;
+    }
+    auto list = ReadDesktopList();
+    if (static_cast<size_t>(dst) >= list.ids.size()) return false;
+    auto item = GetButtonItem(button);
+    ViewModelKind kind =
+        item ? GetViewModelKind(winrt::get_abi(item)) : ViewModelKind::kNone;
+    std::vector<HWND> windows;
+    if (!IsViewModelBridgeAvailable() || kind == ViewModelKind::kNone ||
+        !ResolveButtonWindows(item, kind, windows) || windows.empty()) {
+        Wh_Log(L"Desktop Berths: drag move skipped (no windows resolved)");
+        return false;
+    }
+    HWND focusHwnd = FindFocusedWindowInList(
+        windows, gesture.prevForeground, GetForegroundWindow());
+    bool followFocus = (focusHwnd != nullptr);
+    size_t moved = 0;
+    bool switched = false;
+    bool ok = vd_move::MoveWindowsToDesktop(
+        windows, list.ids[dst], followFocus, moved, switched);
+    Wh_Log(L"Desktop Berths: drag move D%d -> D%d wins=%zu moved=%zu ok=%d follow=%d switched=%d",
+           gesture.sourceGroup, dst, windows.size(), moved, ok ? 1 : 0,
+           followFocus ? 1 : 0, switched ? 1 : 0);
+    if (switched && focusHwnd && IsWindow(focusHwnd)) {
+        if (IsIconic(focusHwnd)) {
+            ShowWindowAsync(focusHwnd, SW_RESTORE);
+        }
+        if (!SetForegroundWindow(focusHwnd)) {
+            SwitchToThisWindow(focusHwnd, TRUE);
+        }
+    }
+    return ok;
+}
+
+HRESULT WINAPI PointerPressed_Hook(void* self, void* rawArgs) {
+    if (!IsGestureThread() || !PointerPressed_Original) {
+        return PointerPressed_Original(self, rawArgs);
+    }
+    HRESULT result = PointerPressed_Original(self, rawArgs);
+    if (FAILED(result) || g_unloading || !g_layoutActive) return result;
+    try {
+        auto source = GestureInterface<FrameworkElement>(self);
+        auto args = GestureInterface<Input::PointerRoutedEventArgs>(rawArgs);
+        auto content = g_dragController.content.get();
+        auto repeater = GetTaskbarRepeater();
+        if (!source || !args || !content || !repeater) return result;
+        auto props = args.GetCurrentPoint(source).Properties();
+        if (!props.IsLeftButtonPressed() || props.IsRightButtonPressed() ||
+            props.IsMiddleButtonPressed()) {
+            return result;
+        }
+        bool inPrimary = false;
+        for (auto const& child : RepeaterElements(repeater)) {
+            if (child == source) {
+                inPrimary = true;
+                break;
+            }
+        }
+        if (!inPrimary) return result;
+
+        RunningButtonSlot const* foundSlot = nullptr;
+        for (auto const& slot : g_runningSlots) {
+            auto slotButton = slot.button.get();
+            if (slotButton && slotButton == source) {
+                foundSlot = &slot;
+                break;
+            }
+        }
+        if (!foundSlot || foundSlot->desktopGroup == kTailGroupKey) {
+            // Closed pinned native TaskListButton on the left zone: manage its
+            // drag reorder uniformly with static proxy icons so native drag
+            // never fights the overlay or jumps across running pins.
+            if (!g_settings.pinnedHidden.load()) {
+                StartPinnedDragSession(source, source, content, false, args);
+            }
+            return result;
+        }
+
+        FinishPinnedDrag(true);
+        AbortActiveDrag();
+        auto pt = args.GetCurrentPoint(content);
+        auto& g = g_dragGesture;
+        g = DragGesture{};
+        g.active = true;
+        g.source = source;
+        g.content = content;
+        g.pointer = args.Pointer();
+        g.pointerId = args.Pointer().PointerId();
+        g.originX = pt.Position().X;
+        g.prevForeground = GetForegroundWindow();
+        g.sourceGroup = foundSlot->desktopGroup;
+        g.targetGroup = foundSlot->desktopGroup;
+        g.appId = ButtonAppId(source);
+        g.width = std::max(1.0, foundSlot->endX - foundSlot->startX);
+        g.startLayoutX = CurrentLayoutContentX(source, content);
+        double baseTranslation = 0.0;
+        try {
+            baseTranslation = source.Translation().x;
+        } catch (...) {
+        }
+        g.startVisualX = g.startLayoutX + baseTranslation;
+        g.desiredX = g.startVisualX;
+        g.lastVisualX = g.startVisualX;
+
+        g.minX = 0.0;
+        double contentWidth = static_cast<double>(content.ActualWidth());
+        if (contentWidth < g.startVisualX + g.width) {
+            if (HWND trayWnd = g_taskbarWindow) {
+                RECT wr{};
+                if (GetWindowRect(trayWnd, &wr)) {
+                    double scale = 1.0;
+                    try {
+                        if (auto xr = content.XamlRoot()) {
+                            double s = xr.RasterizationScale();
+                            if (s > 0.1) scale = s;
+                        }
+                    } catch (...) {
+                    }
+                    contentWidth = std::max(
+                        contentWidth,
+                        static_cast<double>(wr.right - wr.left) / scale);
+                }
+            }
+        }
+        g.maxX = std::max(g.startVisualX, contentWidth - g.width);
+        g.originalSlotX =
+            Controls::Primitives::LayoutInformation::GetLayoutSlot(source).X;
+        g.originalGroupOrders = g_groupOrder;
+
+        for (auto const& slot : g_runningSlots) {
+            if (slot.desktopGroup != foundSlot->desktopGroup) continue;
+            auto slotButton = slot.button.get();
+            if (!slotButton) continue;
+            DragSlotInfo info;
+            info.element = slotButton;
+            info.appId = slot.appId.empty() ? ButtonAppId(slotButton)
+                                            : slot.appId;
+            info.startX = slot.startX;
+            info.endX = slot.endX;
+            if (slotButton == source) {
+                g.sourceIndex = static_cast<int>(g.groupSlots.size());
+            }
+            g.groupSlots.push_back(std::move(info));
+        }
+        if (g.sourceIndex < 0) {
+            ResetDragGestureState();
+            return result;
+        }
+        g.lastPreviewIndex = g.sourceIndex;
+    } catch (...) {
+        ResetDragGestureState();
+    }
+    return result;
+}
+
+HRESULT WINAPI PointerMoved_Hook(void* self, void* rawArgs) {
+    if (!IsGestureThread() || !PointerMoved_Original) {
+        return PointerMoved_Original(self, rawArgs);
+    }
+    try {
+        auto source = GestureInterface<FrameworkElement>(self);
+        auto args = GestureInterface<Input::PointerRoutedEventArgs>(rawArgs);
+        if (PinnedDragMatches(source, args, false)) {
+            args.Handled(true);
+            auto content = g_pinnedDrag.content.get();
+            auto repeater = GetTaskbarRepeater();
+            if (g_unloading || !content || !repeater ||
+                !args.GetCurrentPoint(source)
+                     .Properties()
+                     .IsLeftButtonPressed() ||
+                (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) {
+                FinishPinnedDrag(true, self, rawArgs);
+                return S_OK;
+            }
+            double x = args.GetCurrentPoint(content).Position().X;
+            if (!g_pinnedDrag.dragged &&
+                std::abs(x - g_pinnedDrag.originX) < 5.0) {
+                return S_OK;
+            }
+            if (!g_pinnedDrag.dragged) {
+                BeginPinnedDragging(args.Pointer(), x);
+            } else {
+                UpdatePinnedDragVisual(x);
+            }
+            return S_OK;
+        }
+        if (!DragGestureMatches(source, args)) {
+            return PointerMoved_Original(self, rawArgs);
+        }
+        args.Handled(true);
+        auto content = g_dragGesture.content.get();
+        auto repeater = GetTaskbarRepeater();
+        if (g_unloading || !content || !repeater ||
+            !args.GetCurrentPoint(source).Properties().IsLeftButtonPressed() ||
+            (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) {
+            CancelActiveDrag(self, rawArgs);
+            return S_OK;
+        }
+        auto pt = args.GetCurrentPoint(content);
+        double x = pt.Position().X;
+        if (!g_dragGesture.dragged &&
+            std::abs(x - g_dragGesture.originX) < 5.0) {
+            return S_OK;
+        }
+        if (!g_dragGesture.dragged) {
+            BeginDraggingGesture(args.Pointer(), x);
+        } else {
+            UpdateDragVisual(x);
+        }
+        return S_OK;
+    } catch (...) {
+        if (g_dragGesture.active) CancelActiveDrag(self, rawArgs);
+        return S_OK;
+    }
+}
+
+HRESULT WINAPI PointerReleased_Hook(void* self, void* rawArgs) {
+    if (!IsGestureThread() || !PointerReleased_Original) {
+        return PointerReleased_Original(self, rawArgs);
+    }
+    try {
+        auto source = GestureInterface<FrameworkElement>(self);
+        auto args = GestureInterface<Input::PointerRoutedEventArgs>(rawArgs);
+        if (PinnedDragMatches(source, args, false)) {
+            if (!g_pinnedDrag.dragged) {
+                ResetPinnedDragState();
+                return PointerReleased_Original(self, rawArgs);
+            }
+            args.Handled(true);
+            bool canceled =
+                g_unloading || (GetAsyncKeyState(VK_ESCAPE) & 0x8000);
+            FinishPinnedDrag(canceled, self, rawArgs);
+            return S_OK;
+        }
+        if (!DragGestureMatches(source, args)) {
+            return PointerReleased_Original(self, rawArgs);
+        }
+        if (!g_dragGesture.dragged) {
+            ResetDragGestureState();
+            // Normal click: let Explorer handle the real release untouched.
+            return PointerReleased_Original(self, rawArgs);
+        }
+        args.Handled(true);
+        DragGesture gesture = g_dragGesture;
+        ResetDragGestureState();
+        // Reset TaskListButton's pressed visual state and gesture recognizer
+        // without running PointerReleased_Original (which would activate/click).
+        CancelNativePressState(self, rawArgs);
+
+        double dropX = gesture.desiredX;
+        auto content = gesture.content.get();
+        int dst = -1;
+        if (content) {
+            try {
+                auto pt = args.GetCurrentPoint(content);
+                double x = pt.Position().X;
+                dropX = std::clamp(
+                    gesture.startVisualX + (x - gesture.originX),
+                    gesture.minX, gesture.maxX);
+                DesktopGroupZone zone;
+                dst = HitTestDesktopZone(x, &zone);
+            } catch (...) {
+            }
+        } else {
+            dst = gesture.targetGroup;
+        }
+
+        bool canceled =
+            g_unloading || (GetAsyncKeyState(VK_ESCAPE) & 0x8000);
+        bool crossDesktop =
+            !canceled && dst >= 0 && dst != gesture.sourceGroup &&
+            dst != kTailGroupKey && g_settings.dragToMoveDesktop.load();
+        if (crossDesktop) {
+            RestoreOriginalGroupOrders(gesture);
+            RestoreDraggedNativeState(gesture);
+            bool moved = MoveGestureWindowToDesktop(gesture, dst);
+            StartDragSettle(gesture, dropX, moved ? dst : gesture.sourceGroup,
+                            moved ? 1500 : 600);
+            if (moved) InvalidateCache();
+            RequestRefresh();
+        } else if (!canceled && dst == gesture.sourceGroup) {
+            // Keep the reordered preview (already stored in g_groupOrder).
+            RestoreDraggedNativeState(gesture);
+            StartDragSettle(gesture, dropX, gesture.sourceGroup, 800);
+            RequestRefresh();
+        } else {
+            RestoreOriginalGroupOrders(gesture);
+            RestoreDraggedNativeState(gesture);
+            StartDragSettle(gesture, dropX, gesture.sourceGroup, 600);
+            RequestRefresh();
+        }
+        Wh_Log(L"Desktop Berths: drag release grp=D%d dst=D%d dropX=%.1f "
+               L"cross=%d cancel=%d",
+               gesture.sourceGroup, dst, dropX, crossDesktop ? 1 : 0,
+               canceled ? 1 : 0);
+        return S_OK;
+    } catch (...) {
+        if (g_dragGesture.active) CancelActiveDrag(self, rawArgs);
+        return S_OK;
+    }
+}
+
+HRESULT WINAPI PointerCaptureLost_Hook(void* self, void* rawArgs) {
+    if (!IsGestureThread() || !PointerCaptureLost_Original) {
+        return PointerCaptureLost_Original(self, rawArgs);
+    }
+    try {
+        if (!g_cancelingNativePress &&
+            (g_dragGesture.active || g_pinnedDrag.active)) {
+            auto source = GestureInterface<FrameworkElement>(self);
+            auto args = GestureInterface<Input::PointerRoutedEventArgs>(rawArgs);
+            if (PinnedDragMatches(source, args, false)) {
+                FinishPinnedDrag(true);
+            } else if (DragGestureMatches(source, args)) {
+                CancelActiveDrag();
+            }
+        }
+    } catch (...) {
+    }
+    return PointerCaptureLost_Original(self, rawArgs);
+}
+
+HRESULT WINAPI PointerCanceled_Hook(void* self, void* rawArgs) {
+    if (!IsGestureThread() || !PointerCanceled_Original) {
+        return PointerCanceled_Original(self, rawArgs);
+    }
+    try {
+        if (!g_cancelingNativePress &&
+            (g_dragGesture.active || g_pinnedDrag.active)) {
+            auto source = GestureInterface<FrameworkElement>(self);
+            auto args = GestureInterface<Input::PointerRoutedEventArgs>(rawArgs);
+            if (PinnedDragMatches(source, args, false)) {
+                FinishPinnedDrag(true);
+            } else if (DragGestureMatches(source, args)) {
+                CancelActiveDrag();
+            }
+        }
+    } catch (...) {
+    }
+    return PointerCanceled_Original(self, rawArgs);
+}
+
+void TaskbarDragController::Detach() {
+    AbortActiveDrag();
+    content = {};
+}
 
 HWND FindFocusedWindowInList(const std::vector<HWND>& windows,
                              HWND prevForeground,
@@ -2262,213 +3549,6 @@ HWND FindFocusedWindowInList(const std::vector<HWND>& windows,
     return nullptr;
 }
 
-struct TaskbarDragController {
-    winrt::weak_ref<FrameworkElement> attachedTo;
-    Input::PointerEventHandler pressedHandler{nullptr};
-    Input::PointerEventHandler movedHandler{nullptr};
-    Input::PointerEventHandler releasedHandler{nullptr};
-    Input::PointerEventHandler canceledHandler{nullptr};
-    DragSession session;
-
-    void FinishDrop() {
-        if (!session.active) {
-            session.Reset();
-            return;
-        }
-        int src = session.sourceGroup;
-        int dst = session.targetGroup;
-        HWND prevFg = session.prevForeground;
-        auto button = session.button.get();
-        session.Reset();
-
-        if (!button || dst < 0 || dst == src || dst == kTailGroupKey) return;
-        auto list = ReadDesktopList();
-        if (static_cast<size_t>(dst) >= list.ids.size()) return;
-
-        auto item = GetButtonItem(button);
-        ViewModelKind kind = item ? GetViewModelKind(winrt::get_abi(item))
-                                  : ViewModelKind::kNone;
-        std::vector<HWND> windows;
-        if (!IsViewModelBridgeAvailable() || kind == ViewModelKind::kNone ||
-            !ResolveButtonWindows(item, kind, windows) || windows.empty()) {
-            Wh_Log(L"Desktop Berths: drag move skipped (no windows resolved)");
-            return;
-        }
-
-        HWND focusHwnd =
-            FindFocusedWindowInList(windows, prevFg, GetForegroundWindow());
-        bool followFocus = (focusHwnd != nullptr);
-        size_t moved = 0;
-        bool switched = false;
-        bool ok = vd_move::MoveWindowsToDesktop(
-            windows, list.ids[dst], followFocus, moved, switched);
-        Wh_Log(L"Desktop Berths: drag move D%d -> D%d wins=%zu moved=%zu ok=%d follow=%d switched=%d",
-               src, dst, windows.size(), moved, ok ? 1 : 0,
-               followFocus ? 1 : 0, switched ? 1 : 0);
-        if (switched && focusHwnd && IsWindow(focusHwnd)) {
-            if (IsIconic(focusHwnd)) {
-                ShowWindowAsync(focusHwnd, SW_RESTORE);
-            }
-            if (!SetForegroundWindow(focusHwnd)) {
-                SwitchToThisWindow(focusHwnd, TRUE);
-            }
-        }
-        if (ok) {
-            SuppressSlideAnimation(button);
-            InvalidateCache();
-            RequestRefresh();
-        }
-    }
-
-    void Attach(FrameworkElement const& content) {
-        if (!content) return;
-        if (attachedTo.get() == content) return;
-        Detach();
-        try {
-            pressedHandler = Input::PointerEventHandler(
-                [this](winrt::Windows::Foundation::IInspectable const&,
-                       Input::PointerRoutedEventArgs const& args) {
-                    if (g_unloading || !g_layoutActive ||
-                        !g_settings.dragToMoveDesktop.load()) {
-                        return;
-                    }
-                    auto contentEl = attachedTo.get();
-                    if (!contentEl) return;
-                    try {
-                        auto pt = args.GetCurrentPoint(contentEl);
-                        if (!pt.Properties().IsLeftButtonPressed()) return;
-                        double x = pt.Position().X;
-                        for (auto const& slot : g_runningSlots) {
-                            if (x >= slot.startX && x <= slot.endX) {
-                                auto btn = slot.button.get();
-                                if (btn && slot.desktopGroup != kTailGroupKey) {
-                                    session.Reset();
-                                    session.pressed = true;
-                                    session.startX = x;
-                                    session.lastX = x;
-                                    session.sourceGroup = slot.desktopGroup;
-                                    session.targetGroup = slot.desktopGroup;
-                                    session.prevForeground = GetForegroundWindow();
-                                    session.button = btn;
-                                    session.content = contentEl;
-                                }
-                                break;
-                            }
-                        }
-                    } catch (...) {
-                    }
-                });
-
-            movedHandler = Input::PointerEventHandler(
-                [this](winrt::Windows::Foundation::IInspectable const&,
-                       Input::PointerRoutedEventArgs const& args) {
-                    if (!session.pressed || g_unloading) return;
-                    auto contentEl = session.content.get();
-                    if (!contentEl) {
-                        session.Reset();
-                        return;
-                    }
-                    try {
-                        auto pt = args.GetCurrentPoint(contentEl);
-                        if (!pt.Properties().IsLeftButtonPressed()) {
-                            FinishDrop();
-                            return;
-                        }
-                        double x = pt.Position().X;
-                        session.lastX = x;
-                        if (!session.active &&
-                            std::abs(x - session.startX) >= 8.0) {
-                            session.active = true;
-                        }
-                        if (session.active) {
-                            DesktopGroupZone zone;
-                            int dst = HitTestDesktopZone(x, &zone);
-                            session.targetGroup = dst;
-                            if (dst >= 0 && dst != session.sourceGroup &&
-                                dst != kTailGroupKey) {
-                                g_dragHighlight.ShowZone(contentEl, zone);
-                            } else {
-                                g_dragHighlight.Hide();
-                            }
-                        }
-                    } catch (...) {
-                    }
-                });
-
-            releasedHandler = Input::PointerEventHandler(
-                [this](winrt::Windows::Foundation::IInspectable const&,
-                       Input::PointerRoutedEventArgs const& args) {
-                    if (!session.pressed) return;
-                    try {
-                        if (auto contentEl = session.content.get()) {
-                            auto pt = args.GetCurrentPoint(contentEl);
-                            DesktopGroupZone zone;
-                            int dst = HitTestDesktopZone(pt.Position().X, &zone);
-                            if (dst >= 0) session.targetGroup = dst;
-                        }
-                    } catch (...) {
-                    }
-                    FinishDrop();
-                });
-
-            canceledHandler = Input::PointerEventHandler(
-                [this](winrt::Windows::Foundation::IInspectable const&,
-                       Input::PointerRoutedEventArgs const&) {
-                    if (!session.pressed) return;
-                    if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
-                        FinishDrop();
-                    } else {
-                        session.Reset();
-                    }
-                });
-
-            content.AddHandler(UIElement::PointerPressedEvent(),
-                               winrt::box_value(pressedHandler), true);
-            content.AddHandler(UIElement::PointerMovedEvent(),
-                               winrt::box_value(movedHandler), true);
-            content.AddHandler(UIElement::PointerReleasedEvent(),
-                               winrt::box_value(releasedHandler), true);
-            content.AddHandler(UIElement::PointerCanceledEvent(),
-                               winrt::box_value(canceledHandler), true);
-            attachedTo = content;
-        } catch (...) {
-            Detach();
-        }
-    }
-
-    void Detach() {
-        session.Reset();
-        if (auto content = attachedTo.get()) {
-            try {
-                if (pressedHandler) {
-                    content.RemoveHandler(UIElement::PointerPressedEvent(),
-                                          winrt::box_value(pressedHandler));
-                }
-                if (movedHandler) {
-                    content.RemoveHandler(UIElement::PointerMovedEvent(),
-                                          winrt::box_value(movedHandler));
-                }
-                if (releasedHandler) {
-                    content.RemoveHandler(UIElement::PointerReleasedEvent(),
-                                          winrt::box_value(releasedHandler));
-                }
-                if (canceledHandler) {
-                    content.RemoveHandler(UIElement::PointerCanceledEvent(),
-                                          winrt::box_value(canceledHandler));
-                }
-            } catch (...) {
-            }
-        }
-        pressedHandler = nullptr;
-        movedHandler = nullptr;
-        releasedHandler = nullptr;
-        canceledHandler = nullptr;
-        attachedTo = {};
-    }
-};
-
-TaskbarDragController g_dragController;
-
 // ---------------------------------------------------------------------------
 // Layout planning
 // ---------------------------------------------------------------------------
@@ -2480,6 +3560,7 @@ struct ButtonInfo {
     int pinned = -1;  // 1 pinned, 0 not pinned, -1 unknown
     int desktopGroup = kTailGroupKey;
     bool overflow = false;
+    std::wstring appId;
 };
 
 struct ButtonInfoCacheEntry {
@@ -2608,20 +3689,50 @@ struct PlanResult {
     std::vector<double> separatorPositions;
 };
 
+enum class PlanZone { System, Pinned, Offscreen, Running };
+
 struct Placement {
     winrt::weak_ref<FrameworkElement> element;
     float x;
+    PlanZone zone = PlanZone::System;
+    bool snap = false;
+};
+
+struct PrevPlacement {
+    winrt::weak_ref<FrameworkElement> element;
+    PlanZone zone = PlanZone::System;
+    float x = 0;
 };
 
 thread_local std::unordered_map<void*, Placement> g_arrangePlan;
+thread_local std::unordered_map<void*, PrevPlacement> g_prevPlan;
+thread_local bool g_havePrevPlan = false;
 thread_local bool g_useArrangePlan = false;
 thread_local bool g_insideArrange = false;
 thread_local PlanResult g_planResult;
 
-void PlanElement(FrameworkElement const& element, double x) {
-    g_arrangePlan.emplace(
-        winrt::get_abi(element),
-        Placement{element, static_cast<float>(x)});
+void PlanElement(FrameworkElement const& element, double x, PlanZone zone) {
+    void* key = winrt::get_abi(element);
+    bool snap = false;
+    if (zone != PlanZone::System) {
+        if (!g_havePrevPlan) {
+            // First arranged frame: snap everything from native layout to our
+            // layout instead of animating the whole taskbar across.
+            snap = true;
+        } else {
+            auto prev = g_prevPlan.find(key);
+            if (prev != g_prevPlan.end() &&
+                prev->second.element.get() == element) {
+                // Cross-zone moves (pinned <-> running, visible <-> hidden)
+                // snap; moves inside one zone keep the native animation.
+                snap = prev->second.zone != zone;
+            } else if (zone == PlanZone::Offscreen) {
+                snap = true;
+            }
+        }
+    }
+    g_arrangePlan.emplace(key, Placement{element, static_cast<float>(x),
+                                         zone, snap});
 }
 
 bool BuildLayoutPlan() {
@@ -2684,7 +3795,7 @@ bool BuildLayoutPlan() {
         for (auto const& button : systemButtons) {
             double width = SystemButtonWidth(button);
             if (width > 0) {
-                PlanElement(button, leftEdge - repeaterX);
+                PlanElement(button, leftEdge - repeaterX, PlanZone::System);
                 leftEdge += width;
             }
         }
@@ -2743,6 +3854,7 @@ bool BuildLayoutPlan() {
             auto resolved = ResolveButton(button.element, true, button.running);
             button.pinned = resolved.pinned;
             button.desktopGroup = resolved.desktopGroup;
+            button.appId = ButtonAppId(button.element);
         }
 
         struct PinnedSlot {
@@ -2817,29 +3929,63 @@ bool BuildLayoutPlan() {
             }
         }
 
+        // Apply in-memory drag-reordered order within the left pinned zone so
+        // closed native buttons and running proxy icons reorder together.
+        if (!g_pinnedOrder.empty() && pinnedSlots.size() >= 2) {
+            auto pinnedRankOf = [&](PinnedSlot const& s, int fallback) {
+                if (s.button && !s.button->appId.empty()) {
+                    auto it = std::find(g_pinnedOrder.begin(),
+                                        g_pinnedOrder.end(), s.button->appId);
+                    if (it != g_pinnedOrder.end()) {
+                        return static_cast<int>(it - g_pinnedOrder.begin());
+                    }
+                }
+                return 100000 + fallback;
+            };
+            std::vector<std::pair<PinnedSlot, int>> keyed;
+            keyed.reserve(pinnedSlots.size());
+            for (int i = 0; i < static_cast<int>(pinnedSlots.size()); ++i) {
+                keyed.emplace_back(pinnedSlots[i], i);
+            }
+            std::stable_sort(
+                keyed.begin(), keyed.end(),
+                [&](auto const& a, auto const& b) {
+                    return pinnedRankOf(a.first, a.second) <
+                           pinnedRankOf(b.first, b.second);
+                });
+            for (size_t i = 0; i < pinnedSlots.size(); ++i) {
+                pinnedSlots[i] = keyed[i].first;
+            }
+        }
+
         size_t pinnedNativeCount = 0;
         size_t pinnedProxyCount = 0;
+        g_pinnedSlots.clear();
         double pinnedCursor = pinnedStart;
         for (auto const& slot : pinnedSlots) {
+            double slotWidth = slot.width * pinnedStep;
             if (!slot.isProxy) {
                 pinnedNativeCount++;
                 g_planResult.pinnedStyles.emplace_back(slot.button->element,
                                                        pinnedVisible);
                 if (pinnedVisible) {
-                    PlanElement(slot.button->element, pinnedCursor - repeaterX);
+                    PlanElement(slot.button->element, pinnedCursor - repeaterX,
+                                PlanZone::Pinned);
                 } else {
                     // Moving the rect off-screen hides the pinned section
                     // without mutating Visibility/ItemsRepeater layout or
                     // Windows' pins.
-                    PlanElement(slot.button->element, -10000.0 - repeaterX);
+                    PlanElement(slot.button->element, -10000.0 - repeaterX,
+                                PlanZone::Offscreen);
                 }
             } else {
                 pinnedProxyCount++;
                 if (pinnedVisible) {
                     PinnedProxyItem proxy;
                     proxy.sourceButton = slot.button->element;
+                    proxy.appId = slot.button->appId;
                     proxy.x = pinnedCursor + VisualShiftX(slot.button->element);
-                    proxy.width = slot.width * pinnedStep;
+                    proxy.width = slotWidth;
                     proxy.height = slot.button->element.ActualHeight();
                     proxy.tile = sharedTileStyle.hasTile
                                      ? sharedTileStyle
@@ -2856,13 +4002,48 @@ bool BuildLayoutPlan() {
                     g_planResult.pinnedProxies.push_back(std::move(proxy));
                 }
             }
-            if (pinnedVisible) pinnedCursor += slot.width * pinnedStep;
+            if (pinnedVisible) {
+                g_pinnedSlots.push_back({slot.button->appId, slot.isProxy,
+                                         slot.button->element, pinnedCursor,
+                                         pinnedCursor + slotWidth});
+                pinnedCursor += slotWidth;
+            }
         }
 
         // Running zone grouped by virtual desktop index.
         std::map<int, std::vector<ButtonInfo*>> groupsByKey;
         for (auto* button : runningButtons) {
             groupsByKey[button->desktopGroup].push_back(button);
+        }
+        // Apply in-memory drag-reordered app order within each desktop group.
+        for (auto& [key, buttons] : groupsByKey) {
+            auto orderIt = g_groupOrder.find(key);
+            if (orderIt == g_groupOrder.end() || buttons.size() < 2) continue;
+            auto const& order = orderIt->second;
+            auto rankOf = [&](ButtonInfo* button, int fallback) {
+                if (!button->appId.empty()) {
+                    auto it = std::find(order.begin(), order.end(),
+                                        button->appId);
+                    if (it != order.end()) {
+                        return static_cast<int>(it - order.begin());
+                    }
+                }
+                return 100000 + fallback;
+            };
+            std::vector<std::pair<ButtonInfo*, int>> keyed;
+            keyed.reserve(buttons.size());
+            for (int i = 0; i < static_cast<int>(buttons.size()); ++i) {
+                keyed.emplace_back(buttons[i], i);
+            }
+            std::stable_sort(
+                keyed.begin(), keyed.end(),
+                [&](auto const& a, auto const& b) {
+                    return rankOf(a.first, a.second) <
+                           rankOf(b.first, b.second);
+                });
+            for (size_t i = 0; i < buttons.size(); ++i) {
+                buttons[i] = keyed[i].first;
+            }
         }
 
         const auto& desktopList = GetDesktopList();
@@ -2943,11 +4124,12 @@ bool BuildLayoutPlan() {
             }
             for (auto* button : buttons) {
                 double btnStartX = x + runningShiftX;
-                PlanElement(button->element, x - repeaterX);
+                PlanElement(button->element, x - repeaterX, PlanZone::Running);
                 x += button->width * step;
                 if (!button->overflow && key >= 0 && key != kTailGroupKey) {
-                    g_runningSlots.push_back(
-                        {button->element, key, btnStartX, x + runningShiftX});
+                    g_runningSlots.push_back({button->element, key, btnStartX,
+                                              x + runningShiftX,
+                                              button->appId});
                 }
             }
             if (key >= 0 && key != kTailGroupKey) {
@@ -2970,6 +4152,14 @@ bool BuildLayoutPlan() {
                    freeSpan, runningWidth,
                    (tray || trayExtensionElement) ? 1 : 0);
         }
+
+        g_prevPlan.clear();
+        for (auto const& [key, placement] : g_arrangePlan) {
+            g_prevPlan.emplace(
+                key, PrevPlacement{placement.element, placement.zone,
+                                   placement.x});
+        }
+        g_havePrevPlan = true;
 
         g_planResult.ready = true;
         return true;
@@ -2997,16 +4187,20 @@ using ElementArrange_t =
 ElementArrange_t ElementArrange_Original = nullptr;
 
 void SnapElementOffsetX(FrameworkElement const& element, float rectX) {
+    if (!IsTaskButton(element)) return;
     try {
         auto visual =
             Hosting::ElementCompositionPreview::GetElementVisual(element);
         visual.StopAnimation(L"Offset");
-        visual.StopAnimation(L"Translation");
-        if (!IsTaskButton(element)) return;
+        visual.Properties().StopAnimation(L"Translation");
+        // Zero any leftover Translation from an in-flight native reposition
+        // transition; StopAnimation alone can freeze it at a shifted value.
+        element.Translation(
+            winrt::Windows::Foundation::Numerics::float3{0, 0, 0});
         float marginLeft = static_cast<float>(element.Margin().Left);
         float targetX = rectX + marginLeft;
         auto offset = visual.Offset();
-        if (std::abs(offset.x - targetX) > 0.5f) {
+        if (std::abs(offset.x - targetX) > 0.05f) {
             static std::atomic<int> loggedSnaps{0};
             if (loggedSnaps.fetch_add(1) < 3) {
                 Wh_Log(L"Desktop Berths: snap offset %.1f -> %.1f "
@@ -3022,6 +4216,8 @@ void SnapElementOffsetX(FrameworkElement const& element, float rectX) {
 
 HRESULT WINAPI ElementArrange_Hook(void* self,
                                    winrt::Windows::Foundation::Rect rect) {
+    FrameworkElement snappedElement{nullptr};
+    float snappedX = 0.0f;
     if (g_useArrangePlan && !g_unloading) {
         try {
             FrameworkElement element{nullptr};
@@ -3030,25 +4226,38 @@ HRESULT WINAPI ElementArrange_Hook(void* self,
             if (element) {
                 auto found = g_arrangePlan.find(winrt::get_abi(element));
                 if (found != g_arrangePlan.end()) {
-                    SuppressSlideAnimation(element);
-                    rect.X = found->second.x;
+                    auto dragged = g_dragGesture.source.get();
+                    auto draggedPinned = (!g_pinnedDrag.isProxy &&
+                                          g_pinnedDrag.active &&
+                                          g_pinnedDrag.dragged)
+                                             ? g_pinnedDrag.visual.get()
+                                             : nullptr;
+                    if (g_dragGesture.active && g_dragGesture.dragged &&
+                        dragged && dragged == element) {
+                        // Keep the held button's layout slot frozen so its
+                        // pointer-relative Translation stays 1:1 while
+                        // neighbours animate into their new preview slots.
+                        rect.X = g_dragGesture.originalSlotX;
+                    } else if (draggedPinned && draggedPinned == element) {
+                        rect.X = g_pinnedDrag.originalSlotX;
+                    } else {
+                        rect.X = found->second.x;
+                        if (found->second.snap) {
+                            // Disable native reposition for this element only.
+                            HoldNativeAnimation(element);
+                            snappedElement = element;
+                            snappedX = found->second.x;
+                        }
+                    }
                 }
             }
         } catch (...) {
         }
     }
     HRESULT hr = ElementArrange_Original(self, rect);
-    if (g_useArrangePlan && !g_unloading) {
+    if (snappedElement) {
         try {
-            FrameworkElement element{nullptr};
-            reinterpret_cast<::IUnknown*>(self)->QueryInterface(
-                winrt::guid_of<FrameworkElement>(), winrt::put_abi(element));
-            if (element) {
-                auto found = g_arrangePlan.find(winrt::get_abi(element));
-                if (found != g_arrangePlan.end()) {
-                    SnapElementOffsetX(element, found->second.x);
-                }
-            }
+            SnapElementOffsetX(snappedElement, snappedX);
         } catch (...) {
         }
     }
@@ -3110,10 +4319,12 @@ void ApplyPendingOverlays() {
     } else {
         g_pinnedProxies.HideAll();
     }
-    if (g_settings.dragToMoveDesktop.load()) {
+    if (content) {
         g_dragController.Attach(content);
     } else {
         g_dragController.Detach();
+    }
+    if (!g_settings.dragToMoveDesktop.load()) {
         g_dragHighlight.Hide();
     }
 }
@@ -3123,8 +4334,11 @@ void ApplyPostArrangePlan() {
         g_layoutActive = false;
         RestoreAllSuppressed();
         RestoreAllButtonAnims();
+        g_prevPlan.clear();
+        g_havePrevPlan = false;
         g_pendingOverlays = {};
-        g_dragController.session.Reset();
+        FinishPinnedDrag(true);
+        AbortActiveDrag();
         g_dragHighlight.Hide();
         g_pinnedProxies.HideAll();
         g_separators.HideAll();
@@ -3133,15 +4347,30 @@ void ApplyPostArrangePlan() {
     g_layoutActive = true;
     PruneDeadButtonAnims();
 
-    // Ensure every planned TaskListButton reaches its target X immediately
-    // even if ItemsRepeater skipped re-arranging a sibling or stopped an
-    // Offset animation mid-flight during close/launch transitions.
+    // Snap only cross-zone / first-pass buttons. Buttons that merely shifted
+    // within the running zone keep running their native reposition animation;
+    // snapped ones are committed here too for siblings the repeater skipped.
+    // Never snap the actively dragged button (its Translation tracks the pointer).
+    auto draggedElement = (g_dragGesture.active && g_dragGesture.dragged)
+                              ? g_dragGesture.source.get()
+                              : nullptr;
+    auto draggedPinnedEl =
+        (g_pinnedDrag.active && g_pinnedDrag.dragged && !g_pinnedDrag.isProxy)
+            ? g_pinnedDrag.visual.get()
+            : nullptr;
     for (auto const& [key, placement] : g_arrangePlan) {
+        if (!placement.snap) continue;
         if (auto element = placement.element.get()) {
-            SuppressSlideAnimation(element);
+            if (draggedElement && element == draggedElement) continue;
+            if (draggedPinnedEl && element == draggedPinnedEl) continue;
+            HoldNativeAnimation(element);
             SnapElementOffsetX(element, placement.x);
         }
     }
+
+    // Finish a completed drag gesture: keep the icon under the pointer while
+    // the preview layout settles, then glide it into its slot.
+    UpdateDragSettleAfterLayout();
 
     // Pinned visual suppression/restoration.
     bool pinnedHidden = g_settings.pinnedHidden.load();
@@ -3354,9 +4583,6 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* self) {
             entry->second.running != running ||
             entry->second.pinned != pinned) {
             entry->second = RunningStateCache{element, running, pinned};
-            if (g_layoutActive) {
-                SuppressSlideAnimation(element);
-            }
             InvalidateCache();
             RequestRefresh();
         }
@@ -3452,13 +4678,28 @@ LRESULT CALLBACK TaskbarSubclassProc(HWND window, UINT message, WPARAM wParam,
         CheckAndRefreshOnChange();
         return 0;
     }
+    if (message == WM_TIMER && wParam == kAnimRestoreTimerId) {
+        if (g_dragSettle.active &&
+            GetTickCount64() >= g_dragSettle.expireAt) {
+            RequestRefresh();
+        }
+        RestoreSettledButtonAnims();
+        return 0;
+    }
     if (message == WM_NCDESTROY) {
         if (g_timerInstalled.exchange(false)) {
             KillTimer(window, kRefreshTimerId);
         }
+        KillTimer(window, kAnimRestoreTimerId);
+        g_dragController.Detach();
         RestoreAllSuppressed();
         RestoreAllButtonAnims();
-        g_dragController.Detach();
+        g_prevPlan.clear();
+        g_havePrevPlan = false;
+        g_groupOrder.clear();
+        g_pinnedOrder.clear();
+        g_pinnedSlots.clear();
+        FinishPinnedDrag(true);
         g_dragHighlight.Cleanup();
         g_desktopZones.clear();
         g_runningSlots.clear();
@@ -3510,9 +4751,16 @@ LRESULT CALLBACK TaskbarSubclassProc(HWND window, UINT message, WPARAM wParam,
         if (g_timerInstalled.exchange(false)) {
             KillTimer(window, kRefreshTimerId);
         }
+        KillTimer(window, kAnimRestoreTimerId);
+        g_dragController.Detach();
         RestoreAllSuppressed();
         RestoreAllButtonAnims();
-        g_dragController.Detach();
+        g_prevPlan.clear();
+        g_havePrevPlan = false;
+        g_groupOrder.clear();
+        g_pinnedOrder.clear();
+        g_pinnedSlots.clear();
+        FinishPinnedDrag(true);
         g_dragHighlight.Cleanup();
         g_desktopZones.clear();
         g_runningSlots.clear();
@@ -3667,6 +4915,23 @@ bool HookTaskbarViewSymbols(HMODULE module) {
          &TaskListButton_UpdateVisualStates_Original,
          TaskListButton_UpdateVisualStates_Hook,
          true},
+        // Drag gesture: native left-drag on a running button is replaced only
+        // after the drag threshold so normal clicks/hover stay untouched.
+        {{LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskListButton,struct winrt::Windows::UI::Xaml::Controls::IControlOverrides>::OnPointerPressed(void *))"},
+         &PointerPressed_Original,
+         PointerPressed_Hook},
+        {{LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskListButton,struct winrt::Windows::UI::Xaml::Controls::IControlOverrides>::OnPointerMoved(void *))"},
+         &PointerMoved_Original,
+         PointerMoved_Hook},
+        {{LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskListButton,struct winrt::Windows::UI::Xaml::Controls::IControlOverrides>::OnPointerReleased(void *))"},
+         &PointerReleased_Original,
+         PointerReleased_Hook},
+        {{LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskListButton,struct winrt::Windows::UI::Xaml::Controls::IControlOverrides>::OnPointerCaptureLost(void *))"},
+         &PointerCaptureLost_Original,
+         PointerCaptureLost_Hook},
+        {{LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskListButton,struct winrt::Windows::UI::Xaml::Controls::IControlOverrides>::OnPointerCanceled(void *))"},
+         &PointerCanceled_Original,
+         PointerCanceled_Hook},
         // View-model bridge (addresses only, nothing is hooked). Optional:
         // without them buttons stay in the running zone at native order.
         {{LR"(const winrt::impl::produce<struct winrt::Taskbar::implementation::TaskListWindowViewModel,struct winrt::Taskbar::ITaskListWindowViewModel>::`vftable')"},
@@ -3714,10 +4979,16 @@ bool HookTaskbarViewSymbols(HMODULE module) {
         WindhawkUtils::HookSymbols(module, taskbarViewHooks,
                                    ARRAYSIZE(taskbarViewHooks));
     Wh_Log(L"Desktop Berths: ArrangeOverride %s, IsRunning %s, "
-           L"UpdateVisualStates %s, view-model bridge %s, IsPinned %s",
+           L"UpdateVisualStates %s, pointer hooks %s, view-model bridge %s, "
+           L"IsPinned %s",
            ArrangeOverride_Original ? L"ok" : L"missing",
            TaskListButton_GetIsRunning_Original ? L"ok" : L"missing",
            TaskListButton_UpdateVisualStates_Original ? L"ok" : L"missing",
+           (PointerPressed_Original && PointerMoved_Original &&
+            PointerReleased_Original && PointerCaptureLost_Original &&
+            PointerCanceled_Original)
+               ? L"ok"
+               : L"missing",
            IsViewModelBridgeAvailable() ? L"ok" : L"missing",
            IsPinnedStateAvailable() ? L"ok" : L"missing");
     return result && ArrangeOverride_Original;
@@ -3816,6 +5087,12 @@ void Wh_ModUninit() {
     g_suppressed.clear();
     g_lastRunningState.clear();
     g_buttonInfoCache.clear();
+    g_groupOrder.clear();
+    g_pinnedOrder.clear();
+    g_pinnedSlots.clear();
+    g_pinnedDrag = PinnedDragState{};
+    g_dragGesture = DragGesture{};
+    g_dragSettle = DragSettle{};
     g_repeaterCache = nullptr;
     g_widgetsCache = nullptr;
     g_widgetsFrame = nullptr;

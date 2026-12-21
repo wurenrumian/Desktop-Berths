@@ -34,7 +34,7 @@
 | `groupSeparator` | `line` / `gap` | `line` | 不同虚拟桌面分组之间留间距并加柔和细分隔线，或仅留间距。 |
 | `separatorColor` | `auto` / `light` / `dark` | `auto` | 分隔线颜色：`auto` 跟随系统任务栏浅/深色切换，也可手动指定亮色或暗色细线。 |
 | `showEmptyDesktops` | `bool` | `false` | 为没有运行窗口的虚拟桌面保留空位槽（含组间距）。 |
-| `dragToMoveDesktop` | `bool` | `true` | 拖拽运行中按钮跨过分组分隔线时，将该应用对应的窗口移动到目标虚拟桌面（若焦点原本在该应用上，则自动切过去并保持聚焦）。 |
+| `dragToMoveDesktop` | `bool` | `true` | 拖拽运行区图标时图标跟随指针：在同一桌面组内松开可按指针位置重排（运行期记住顺序）；拖到其它桌面组的分隔区会高亮目标组，松开后将该应用窗口移动到目标虚拟桌面（若焦点原本在该应用上，则自动切过去并保持聚焦）。 |
 
 ## 工作方式
 
@@ -43,6 +43,7 @@
 - **多窗口与降级**：多窗口应用仍按 Windows 原生分组策略合并；若窗口分布在多个桌面，归入**序号最小**的桌面组。窗口归属查询失败时回退 `IsWindowOnCurrentVirtualDesktop` 归入当前桌面组，仍失败则归入末尾组，不会丢按钮。
 - **虚拟桌面映射与拖拽移窗**：读取与分组仅使用公开 COM 接口 `IVirtualDesktopManager`（`GetWindowDesktopId` / `IsWindowOnCurrentVirtualDesktop`）加只读注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops` 的 `VirtualDesktopIDs` / `CurrentVirtualDesktop`。**拖拽跨组移窗**（`dragToMoveDesktop`）按需懒加载内部 COM 接口（`ImmersiveShell` → `IApplicationViewCollection` + `IVirtualDesktopManagerInternal::MoveViewToDesktop` / `SwitchDesktop`，按 Windows build 匹配 IID/槽位）；若原焦点就在被移动的应用上，会跟随切换到目标桌面并保持聚焦；若未来系统更新导致接口不可用，自动降级并记日志，不影响核心分组与布局。
 - **刷新时机**：桌面切换通过 `CTaskBand::CurrentVirtualDesktopChanged` 即时刷新；按钮状态变化由 `TaskListButton::UpdateVisualStates` 触发；跨桌面移窗与桌面增删由每秒一次的轻量签名轮询覆盖。
+- **动画与拖拽**：运行区内部（启动/关闭未固定应用、桌面分组变化、拖拽重排）保留系统原生重排动画；跨区（固定区 ↔ 运行区、固定区显示/隐藏）仅对跳区按钮重置 `Translation` 并直接落位，避免图标横跨任务栏飞移或残留旧平移量导致图标重叠。拖拽运行区按钮时仅临时接管被拖按钮的动画，图标 1:1 跟随指针、相邻按钮用原生动画让位，松开后平滑滑入目标槽位；普通点击仍走原生点击路径。
 
 ## 兼容性
 
