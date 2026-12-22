@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.1.13] - 2026-12-22
+
+### Fixed
+- 签名轮询每秒重新解析运行中按钮的窗口与各桌面组窗口数，不再依赖 5 秒缓存或总数捷径；同一桌面组内新开/关闭窗口后，多窗口叠层阴影会在 1 秒内按该桌面组实际窗口数刷新（避免单窗口时隐藏的 `MultiWindowElement` 一直不恢复）。
+
+## [0.1.12] - 2026-12-22
+
+### Fixed
+- Re-assert the hidden native `MultiWindowElement` on every
+  `TaskListButton::UpdateVisualStates` call. Activation/hover/view-model
+  visual-state transitions could re-show the accent backing on a split
+  button's native slot even while that desktop slice still had one window.
+
+## [0.1.11] - 2026-12-22
+
+### Fixed
+- Multi-desktop grouped buttons now refresh immediately when a window is added
+  or removed in one desktop group: `TaskListButton::UpdateVisualStates` checks
+  the group's window count, and the layout signature now includes per-desktop
+  window counts (previously only the set of occupied desktops was compared, so
+  a second window in an already-occupied desktop group waited for the next
+  unrelated refresh).
+
+## [0.1.10] - 2026-12-22
+
+### 克隆图标多窗口提示
+
+- 拆分到非当前桌面组的克隆图标，当该桌面组内实际有 2 个及以上窗口时，克隆原生按钮的 `MultiWindowElement`（如 Matter 主题的彩色叠层阴影）并绘制在图标背后；组内只有 1 个窗口时仍不显示。
+- 原生按钮与克隆图标的多窗口提示统一按各自桌面组内的窗口数决定：单窗口桌面组隐藏，多窗口桌面组显示，跨桌面时状态一眼可辨。
+- README（中/英/内嵌）与版本号同步更新为 0.1.10。
+
+## [0.1.9] - 2026-12-22
+
+### 多桌面拆分显示修正
+
+- 拆分后的原生按钮按所在桌面组内的窗口数判断：组内仅 1 个窗口时，隐藏 Windows 的 `MultiWindowElement`（如 Matter 主题的彩色阴影/叠层装饰），不再把整个跨桌面分组的窗口数误显示到单个桌面图标上；同组内有 2 个及以上窗口时保留该装饰。
+- 克隆图标槽位不绘制多窗口装饰；拆分结束或窗口数变化后恢复原生显示；重置/卸载时恢复被隐藏的视觉元素透明度。
+- README（中/英/内嵌）与版本号同步更新为 0.1.9。
+
+## [0.1.8] - 2026-12-22
+
+### 多桌面多窗口应用
+
+- 同一个分组任务栏按钮（如文件资源管理器）的窗口分布在多个虚拟桌面时，按桌面拆分显示：每个包含其窗口的桌面组各显示一个图标，当前桌面组（当前桌面没有窗口时取序号最小的桌面组）显示原生按钮，其余桌面组显示同款克隆图标。
+- 克隆图标左键点击会定位到对应桌面的窗口；若目标窗口不在当前桌面，会先切换虚拟桌面（内部 COM 不可用时回退 UI Automation `Invoke`）。
+- 跨桌面拖拽移窗只移动源桌面组中的窗口，同一应用在其它桌面的窗口留在原处；桌面映射不可用时退回移动全部窗口。
+- README（中/英/内嵌）、设置说明与版本号同步更新为 0.1.8。
+
 ## [0.1.7] - 2026-12-21
 
 ### 安全与稳定性
