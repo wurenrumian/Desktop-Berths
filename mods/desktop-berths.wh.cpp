@@ -625,25 +625,45 @@ DesktopList ReadDesktopList() {
         return list;
     }
 
-    BYTE buffer[1024];
-    DWORD size = sizeof(buffer);
+    std::vector<BYTE> buffer(1024);
     DWORD type = 0;
-    if (RegQueryValueExW(key, L"VirtualDesktopIDs", nullptr, &type, buffer,
-                         &size) == ERROR_SUCCESS &&
-        type == REG_BINARY && size >= 16) {
-        for (DWORD offset = 0; offset + 16 <= size; offset += 16) {
-            GUID id;
-            memcpy(&id, buffer + offset, sizeof(GUID));
-            list.ids.push_back(id);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        DWORD size = static_cast<DWORD>(buffer.size());
+        LONG status = RegQueryValueExW(key, L"VirtualDesktopIDs", nullptr, &type,
+                                       buffer.data(), &size);
+        if (status == ERROR_SUCCESS) {
+            if (type == REG_BINARY && size >= 16) {
+                for (DWORD offset = 0; offset + 16 <= size; offset += 16) {
+                    GUID id;
+                    memcpy(&id, buffer.data() + offset, sizeof(GUID));
+                    list.ids.push_back(id);
+                }
+            }
+            break;
         }
+        if (status == ERROR_MORE_DATA && size > buffer.size() &&
+            size <= 1024u * 1024u) {
+            buffer.resize(size);
+            continue;
+        }
+        if (status == ERROR_MORE_DATA) {
+            static std::atomic<bool> loggedOverflow;
+            if (!loggedOverflow.exchange(true)) {
+                Wh_Log(L"Desktop Berths: VirtualDesktopIDs too large (%lu bytes)",
+                       size);
+            }
+        }
+        break;
     }
 
-    size = sizeof(buffer);
+    GUID currentId{};
+    DWORD currentSize = sizeof(currentId);
     type = 0;
-    if (RegQueryValueExW(key, L"CurrentVirtualDesktop", nullptr, &type, buffer,
-                         &size) == ERROR_SUCCESS &&
-        type == REG_BINARY && size == 16) {
-        memcpy(&list.current, buffer, sizeof(GUID));
+    if (RegQueryValueExW(key, L"CurrentVirtualDesktop", nullptr, &type,
+                         reinterpret_cast<BYTE*>(&currentId),
+                         &currentSize) == ERROR_SUCCESS &&
+        type == REG_BINARY && currentSize == sizeof(currentId)) {
+        list.current = currentId;
         list.hasCurrent = true;
     }
 
@@ -854,6 +874,10 @@ XamlRoot TaskbarXamlRoot(HWND taskbarWindow) {
     SharedPtrGuard release{hostSharedPtr[1]};
     if (!hostSharedPtr[0]) return fail(4, L"GetTaskbarHost returned null");
 
+    if (!TaskbarHost_FrameHeight_Original) {
+        return fail(9, L"TaskbarHost::FrameHeight is null");
+    }
+
     size_t elementOffset = 0;
 #if defined(_M_X64) || defined(__x86_64__)
     auto bytes = reinterpret_cast<BYTE const*>(TaskbarHost_FrameHeight_Original);
@@ -887,8 +911,13 @@ XamlRoot TaskbarXamlRoot(HWND taskbarWindow) {
     return nullptr;
 #endif
 
-    auto unknown = *reinterpret_cast<IUnknown**>(
-        reinterpret_cast<BYTE*>(hostSharedPtr[0]) + elementOffset);
+    void* rawUnknown = nullptr;
+    if (!SafeReadPointer(
+            reinterpret_cast<BYTE*>(hostSharedPtr[0]) + elementOffset,
+            &rawUnknown)) {
+        return fail(8, L"hosted element pointer unreadable");
+    }
+    auto unknown = static_cast<IUnknown*>(rawUnknown);
     if (!unknown) return fail(5, L"hosted element pointer is null");
 
     FrameworkElement hostedElement{nullptr};
@@ -1774,6 +1803,17 @@ void ReassertMultiWindowIndicatorHidden(FrameworkElement const& button) {
         it->second.part = part;
     }
     SetElementVisualOpacity(part, 0.0f);
+}
+
+void PruneDeadMultiWindowHidden() {
+    for (auto it = g_multiWindowHidden.begin();
+         it != g_multiWindowHidden.end();) {
+        if (!it->second.button.get()) {
+            it = g_multiWindowHidden.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void RestoreAllMultiWindowHidden() {
@@ -2872,6 +2912,8 @@ ProxyIconOverlay& DesktopAliases() {
 
 struct DesktopGroupZone {
     int desktopGroup = -1;
+    GUID desktopId{};
+    bool hasDesktopId = false;
     double startX = 0.0;
     double endX = 0.0;
 };
@@ -3063,7 +3105,11 @@ struct DragGesture {
     float originalSlotX = 0.0f;
     int originalZIndex = 0;
     int sourceGroup = -1;
+    GUID sourceDesktopId{};
+    bool hasSourceDesktopId = false;
     int targetGroup = -1;
+    GUID targetDesktopId{};
+    bool hasTargetDesktopId = false;
     int sourceIndex = -1;
     int lastPreviewIndex = -1;
     std::wstring appId;
@@ -3317,6 +3363,9 @@ void UpdateDragVisual(double pointerX) {
     DesktopGroupZone zone;
     int dst = HitTestDesktopZone(pointerX, &zone);
     DragGestureState().targetGroup = dst;
+    DragGestureState().hasTargetDesktopId = (dst >= 0) && zone.hasDesktopId;
+    DragGestureState().targetDesktopId =
+        DragGestureState().hasTargetDesktopId ? zone.desktopId : GUID{};
     if (dst >= 0 && dst == DragGestureState().sourceGroup) {
         DragHighlight().Hide();
         if (CanReorderSlots(DragGestureState().appId, DragGestureState().groupSlots,
@@ -3422,14 +3471,30 @@ HWND FindFocusedWindowInList(const std::vector<HWND>& windows,
                              HWND prevForeground,
                              HWND currentForeground);
 
-bool MoveGestureWindowToDesktop(DragGesture const& gesture, int dst) {
+bool MoveGestureWindowToDesktop(DragGesture const& gesture, int dst,
+                                bool hasTargetDesktopId,
+                                const GUID& targetDesktopId) {
     auto button = gesture.source.get();
     if (!button || dst < 0 || dst == gesture.sourceGroup ||
         dst == kTailGroupKey) {
         return false;
     }
     auto list = ReadDesktopList();
-    if (static_cast<size_t>(dst) >= list.ids.size()) return false;
+    GUID resolvedTargetId{};
+    if (hasTargetDesktopId) {
+        if (DesktopIndexOf(list, targetDesktopId) < 0) {
+            Wh_Log(L"Desktop Berths: drag move skipped (target desktop gone)");
+            return false;
+        }
+        resolvedTargetId = targetDesktopId;
+    } else {
+        if (static_cast<size_t>(dst) >= list.ids.size()) return false;
+        resolvedTargetId = list.ids[dst];
+    }
+    if (gesture.hasSourceDesktopId &&
+        IsEqualGUID(gesture.sourceDesktopId, resolvedTargetId)) {
+        return false;
+    }
     auto item = GetButtonItem(button);
     ViewModelKind kind =
         item ? GetViewModelKind(winrt::get_abi(item)) : ViewModelKind::kNone;
@@ -3443,19 +3508,34 @@ bool MoveGestureWindowToDesktop(DragGesture const& gesture, int dst) {
     // moves only the windows that belong to that source desktop group; when
     // desktop mapping is unavailable, keep the old move-all fallback.
     std::vector<HWND> moveWindows;
-    if (gesture.sourceGroup >= 0 &&
-        static_cast<size_t>(gesture.sourceGroup) < list.ids.size() &&
-        EnsureVDM()) {
+    bool anyMapped = false;
+    bool hasSourceId = false;
+    GUID sourceDesktopId{};
+    if (gesture.hasSourceDesktopId) {
+        sourceDesktopId = gesture.sourceDesktopId;
+        hasSourceId = true;
+    } else if (gesture.sourceGroup >= 0 &&
+               static_cast<size_t>(gesture.sourceGroup) < list.ids.size()) {
+        sourceDesktopId = list.ids[gesture.sourceGroup];
+        hasSourceId = true;
+    }
+    if (hasSourceId && EnsureVDM()) {
         for (HWND hwnd : windows) {
             if (!hwnd) continue;
             GUID desktopId{};
-            if (SUCCEEDED(g_vdm->GetWindowDesktopId(hwnd, &desktopId)) &&
-                IsEqualGUID(desktopId, list.ids[gesture.sourceGroup])) {
-                moveWindows.push_back(hwnd);
+            if (SUCCEEDED(g_vdm->GetWindowDesktopId(hwnd, &desktopId))) {
+                anyMapped = true;
+                if (IsEqualGUID(desktopId, sourceDesktopId)) {
+                    moveWindows.push_back(hwnd);
+                }
             }
         }
     }
     if (moveWindows.empty()) {
+        if (anyMapped) {
+            Wh_Log(L"Desktop Berths: drag move skipped (no windows left on source desktop)");
+            return false;
+        }
         moveWindows = windows;
     }
     HWND focusHwnd = FindFocusedWindowInList(
@@ -3464,7 +3544,7 @@ bool MoveGestureWindowToDesktop(DragGesture const& gesture, int dst) {
     size_t moved = 0;
     bool switched = false;
     bool ok = vd_move::MoveWindowsToDesktop(
-        moveWindows, list.ids[dst], followFocus, moved, switched);
+        moveWindows, resolvedTargetId, followFocus, moved, switched);
     Wh_Log(L"Desktop Berths: drag move D%d -> D%d wins=%zu/%zu moved=%zu ok=%d follow=%d switched=%d",
            gesture.sourceGroup, dst, moveWindows.size(), windows.size(), moved,
            ok ? 1 : 0, followFocus ? 1 : 0, switched ? 1 : 0);
@@ -3529,7 +3609,16 @@ HRESULT WINAPI PointerPressed_Hook(void* self, void* rawArgs) {
         g.originX = pt.Position().X;
         g.prevForeground = GetForegroundWindow();
         g.sourceGroup = foundSlot->desktopGroup;
+        const auto& desktopList = GetDesktopList();
+        if (foundSlot->desktopGroup >= 0 &&
+            static_cast<size_t>(foundSlot->desktopGroup) <
+                desktopList.ids.size()) {
+            g.sourceDesktopId = desktopList.ids[foundSlot->desktopGroup];
+            g.hasSourceDesktopId = true;
+        }
         g.targetGroup = foundSlot->desktopGroup;
+        g.targetDesktopId = g.sourceDesktopId;
+        g.hasTargetDesktopId = g.hasSourceDesktopId;
         g.appId = ButtonAppId(source);
         double slotWidth = std::max(1.0, foundSlot->endX - foundSlot->startX);
         g.startLayoutX = CurrentLayoutContentX(source, content);
@@ -3633,6 +3722,8 @@ HRESULT WINAPI PointerReleased_Hook(void* self, void* rawArgs) {
         double dropX = gesture.desiredX;
         auto content = gesture.content.get();
         int dst = -1;
+        bool hasTargetDesktopId = false;
+        GUID targetDesktopId{};
         if (content) {
             try {
                 auto pt = args.GetCurrentPoint(content);
@@ -3642,10 +3733,14 @@ HRESULT WINAPI PointerReleased_Hook(void* self, void* rawArgs) {
                     gesture.minX, gesture.maxX);
                 DesktopGroupZone zone;
                 dst = HitTestDesktopZone(x, &zone);
+                hasTargetDesktopId = (dst >= 0) && zone.hasDesktopId;
+                targetDesktopId = hasTargetDesktopId ? zone.desktopId : GUID{};
             } catch (...) {
             }
         } else {
             dst = gesture.targetGroup;
+            hasTargetDesktopId = gesture.hasTargetDesktopId;
+            targetDesktopId = gesture.targetDesktopId;
         }
 
         bool canceled =
@@ -3656,7 +3751,8 @@ HRESULT WINAPI PointerReleased_Hook(void* self, void* rawArgs) {
         if (crossDesktop) {
             RestoreOriginalGroupOrders(gesture);
             RestoreDraggedNativeState(gesture);
-            bool moved = MoveGestureWindowToDesktop(gesture, dst);
+            bool moved = MoveGestureWindowToDesktop(
+                gesture, dst, hasTargetDesktopId, targetDesktopId);
             // After moving a subset of a multi-desktop group, the native slot
             // may land in a different desktop group than dst (or its primary
             // group may change once the current desktop has no windows left),
@@ -4416,8 +4512,10 @@ bool BuildLayoutPlan() {
             if (buttons.empty()) {
                 x += kEmptyDesktopSlotWidth * step;
                 if (key >= 0 && key != kTailGroupKey) {
+                    bool hasId = static_cast<size_t>(key) < desktopList.ids.size();
                     g_desktopZones.push_back(
-                        {key, groupStartX, x + runningShiftX});
+                        {key, hasId ? desktopList.ids[key] : GUID{}, hasId,
+                         groupStartX, x + runningShiftX});
                 }
                 continue;
             }
@@ -4479,7 +4577,10 @@ bool BuildLayoutPlan() {
                 }
             }
             if (key >= 0 && key != kTailGroupKey) {
-                g_desktopZones.push_back({key, groupStartX, x + runningShiftX});
+                bool hasId = static_cast<size_t>(key) < desktopList.ids.size();
+                g_desktopZones.push_back(
+                    {key, hasId ? desktopList.ids[key] : GUID{}, hasId,
+                     groupStartX, x + runningShiftX});
             }
         }
 
@@ -4739,6 +4840,7 @@ void ApplyPostArrangePlan() {
     }
     g_layoutActive = true;
     PruneDeadButtonAnims();
+    PruneDeadMultiWindowHidden();
 
     // Snap only cross-zone / first-pass buttons. Buttons that merely shifted
     // within the running zone keep running their native reposition animation;
@@ -4861,16 +4963,6 @@ HRESULT WINAPI ArrangeOverride_Hook(
         g_useArrangePlan = saved;
         return result;
     }
-    struct ArrangeGuard {
-        ArrangeGuard() { g_insideArrange = true; }
-        ~ArrangeGuard() {
-            g_useArrangePlan = false;
-            g_arrangePlan.clear();
-            PlanState() = {};
-            g_insideArrange = false;
-        }
-    } guard;
-
     HWND window = EnsureTaskbarWindow();
     static std::atomic<bool> loggedArrangeEntry;
     if (!loggedArrangeEntry.exchange(true)) {
@@ -4909,6 +5001,19 @@ HRESULT WINAPI ArrangeOverride_Hook(
         }
         return ArrangeOverride_Original(self, context, size, resultSize);
     }
+
+    // Only construct ArrangeGuard on the primary taskbar UI thread after
+    // confirming this layout belongs to TaskbarFrameRepeater: g_arrangePlan
+    // and PlanState() are not thread-safe.
+    struct ArrangeGuard {
+        ArrangeGuard() { g_insideArrange = true; }
+        ~ArrangeGuard() {
+            g_useArrangePlan = false;
+            g_arrangePlan.clear();
+            PlanState() = {};
+            g_insideArrange = false;
+        }
+    } guard;
 
     bool planReady = false;
     try {
@@ -5152,8 +5257,13 @@ void ResetRuntimeState(HWND window, bool clearingWindow) {
     g_prevPlan.clear();
     g_havePrevPlan = false;
     g_lastRunningLayoutKey = 0;
+    g_layoutActive = false;
+    g_layoutCentered = false;
     g_lastSignature.clear();
+    g_desktopList = {};
+    g_desktopListGeneration = -1;
     g_buttonInfoCache.clear();
+    g_lastRunningState.clear();
     g_proxyVisualCacheOpt.reset();
     g_groupOrder.clear();
     if (g_dragHighlightOpt) {
@@ -5300,6 +5410,15 @@ void RequestRefresh() {
 
 // CTaskBand::CurrentVirtualDesktopChanged gives an immediate refresh on
 // desktop switch; polling still covers window moves and desktop changes.
+void OnVirtualDesktopChanged() {
+    if (g_unloading) return;
+    if (IsGestureThread()) {
+        CheckAndRefreshOnChange();
+    } else {
+        RequestRefresh();
+    }
+}
+
 using CTaskBand_CurrentVirtualDesktopChanged_t =
     HRESULT(WINAPI*)(void*, void*, void*);
 CTaskBand_CurrentVirtualDesktopChanged_t
@@ -5309,7 +5428,7 @@ HRESULT WINAPI CTaskBand_CurrentVirtualDesktopChanged_Hook(void* pThis,
                                                           void* newDesktop) {
     HRESULT hr = CTaskBand_CurrentVirtualDesktopChanged_Original(
         pThis, oldDesktop, newDesktop);
-    CheckAndRefreshOnChange();
+    OnVirtualDesktopChanged();
     return hr;
 }
 
@@ -5321,7 +5440,7 @@ HRESULT WINAPI CTaskBand_CurrentVirtualDesktopChangedPre24H2_Hook(
     void* pThis, void* objectArray, void* oldDesktop, void* newDesktop) {
     HRESULT hr = CTaskBand_CurrentVirtualDesktopChangedPre24H2_Original(
         pThis, objectArray, oldDesktop, newDesktop);
-    CheckAndRefreshOnChange();
+    OnVirtualDesktopChanged();
     return hr;
 }
 
@@ -5331,7 +5450,7 @@ HRESULT WINAPI CTaskBand_CurrentVirtualDesktopChangedAnimated_Hook(
     void* pThis, void* oldDesktop, void* newDesktop) {
     HRESULT hr = CTaskBand_CurrentVirtualDesktopChangedAnimated_Original(
         pThis, oldDesktop, newDesktop);
-    CheckAndRefreshOnChange();
+    OnVirtualDesktopChanged();
     return hr;
 }
 
@@ -5464,11 +5583,14 @@ HMODULE CurrentTaskbarViewModule() {
 }
 
 void TryHookLoadedTaskbarView(HMODULE loadedModule) {
+    if (g_unloading) return;
     HMODULE taskbarView = CurrentTaskbarViewModule();
     if (taskbarView && taskbarView == loadedModule &&
         !g_viewHooksInstalled.exchange(true)) {
         if (!HookTaskbarViewSymbols(taskbarView)) {
+            g_viewHooksInstalled = false;
             Wh_Log(L"Desktop Berths: failed to hook taskbar view symbols");
+            return;
         }
         Wh_ApplyHookOperations();
     }
@@ -5479,7 +5601,7 @@ LoadLibraryExW_t LoadLibraryExW_Original = nullptr;
 
 HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR fileName, HANDLE file, DWORD flags) {
     HMODULE module = LoadLibraryExW_Original(fileName, file, flags);
-    if (module) TryHookLoadedTaskbarView(module);
+    if (module && !g_unloading) TryHookLoadedTaskbarView(module);
     return module;
 }
 
